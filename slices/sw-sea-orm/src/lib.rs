@@ -9,7 +9,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use sandwich::{events, Error, Event, Loaf, Registrar, ResultExt, Signal, Slice};
+use sandwich::{events, slice, Ctx, Error, Event, Loaf, ResultExt, Signal};
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, SchemaBuilder};
 
 /// The slice name.
@@ -48,6 +48,7 @@ pub struct SeaOrmSlice {
     db: Mutex<Option<DatabaseConnection>>,
 }
 
+#[slice(name = NAME, allow(DB_SCHEMA, DB_READY))]
 impl SeaOrmSlice {
     pub fn new(opts: impl Into<ConnectOptions>) -> Self {
         SeaOrmSlice {
@@ -78,38 +79,34 @@ impl SeaOrmSlice {
             .ok_or_else(|| Error::missing(NAME))?
             .db()
     }
-}
 
-impl Slice for SeaOrmSlice {
-    fn name(&self) -> &str {
-        NAME
+    /// Connect, collect the schema from `DB_SCHEMA`, apply it, emit `DB_READY`.
+    #[on(events::INITIALIZE)]
+    async fn initialize(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
+        let db = Database::connect(self.opts.clone()).await.handler_err()?;
+        let builder = cx
+            .loaf
+            .execute(DB_SCHEMA, db.get_schema_builder(), ())
+            .await?;
+        match self.schema {
+            SchemaMode::Apply => builder.apply(&db).await.handler_err()?,
+            #[cfg(feature = "schema-sync")]
+            SchemaMode::Sync => builder.sync(&db).await.handler_err()?,
+            SchemaMode::None => {}
+        }
+        // the guard is a temporary, dropped at the `;`: not held across `.await`
+        *self.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db);
+        cx.loaf.emit(DB_READY, ()).await
     }
 
-    fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.allow(DB_SCHEMA).allow(DB_READY);
-        r.on_signal(events::INITIALIZE, |s, cx| async move {
-            let db = Database::connect(s.opts.clone()).await.handler_err()?;
-            let builder = cx
-                .loaf
-                .execute(DB_SCHEMA, db.get_schema_builder(), ())
-                .await?;
-            match s.schema {
-                SchemaMode::Apply => builder.apply(&db).await.handler_err()?,
-                #[cfg(feature = "schema-sync")]
-                SchemaMode::Sync => builder.sync(&db).await.handler_err()?,
-                SchemaMode::None => {}
-            }
-            *s.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db);
-            cx.loaf.emit(DB_READY, ()).await
-        });
-        // SHUTDOWN runs in reverse dependency order, so slices that depend on
-        // sea-orm have shut down (and can still use the db) before this runs.
-        r.on_signal(events::SHUTDOWN, |s, _cx| async move {
-            let db = s.db.lock().unwrap_or_else(|e| e.into_inner()).take();
-            if let Some(db) = db {
-                db.close().await.handler_err()?;
-            }
-            Ok(())
-        });
+    /// SHUTDOWN runs in reverse dependency order, so slices that depend on
+    /// sea-orm have shut down (and could still use the db) before this runs.
+    #[on(events::SHUTDOWN)]
+    async fn shutdown(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+        let db = self.db.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(db) = db {
+            db.close().await.handler_err()?;
+        }
+        Ok(())
     }
 }

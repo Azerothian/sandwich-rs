@@ -2,8 +2,8 @@
 
 This document describes how sandwich-rs **behaves today**: its execution
 model, its rules and its public API. The design rationale and phased plan are
-in [`sandwich-rs.md`](sandwich-rs.md), and the user-facing overview is in the
-[README](../README.md). If this document and the code disagree, the tests
+in [`sandwich-rs.md`](sandwich-rs.md), the user guide is
+[`guide.md`](guide.md), and the overview is in the [README](../README.md). If this document and the code disagree, the tests
 under `sandwich/tests/` decide.
 
 - **Reference implementation:** [Azerothian/sandwich](https://github.com/Azerothian/sandwich)
@@ -164,6 +164,103 @@ caught like any other handler panic (§7.7).
 Registering the same key twice from one slice fails that slice with
 `LoadError::DuplicateHandler`. A panic inside `register` fails that slice with
 `LoadError::RegisterPanicked`.
+
+### 3.3 Reaching other slices and app config
+
+Slices share three things.
+
+**Other slices, directly.** `cx.loaf.get::<S>()` returns the first loaded
+slice of type `S` as an `Arc<S>`, and `get_named::<S>(name)` picks one by
+name. The caller then uses `S`'s own methods. The calling crate must depend on
+`S`'s crate. Declare `Dependency::slice::<S>()` too, so `S` initialises first
+and shuts down last.
+
+**Other slices, through keys.** A slice owns a key (a `const` in its crate)
+and emits or executes it. Any slice that knows the key can handle it, and the
+owner never needs to know who listens.
+
+**App config.** The app puts values on the `Jam`, one per type:
+
+```rust
+let (loaf, _) = Jam::new("app").context(AppConfig { .. }).slice(S).load().await?;
+// in any handler:
+let config = cx.loaf.try_context::<AppConfig>()?;   // Arc<AppConfig>
+```
+
+- `Jam::context(value)` stores `Arc::new(value)`. `Jam::context_arc(arc)`
+  stores an `Arc` the app keeps, so the app and the slices share it.
+  Providing the same type again replaces the earlier value.
+- `Loaf::context::<T>()` returns `Option<Arc<T>>`. `Loaf::try_context::<T>()`
+  returns `Err(Error::ContextMissing(type_name))` instead of `None`, for use
+  with `?`.
+- Context is available from the first `LOAD` handler on, and never changes
+  after `load()`. For shared mutable state, provide a type with interior
+  mutability (for example `Mutex<_>`).
+- Config that belongs to one slice is better passed to that slice's
+  constructor (`Users::new(seed)`).
+
+This is the counterpart of TS sandwich, where slices read the config through
+`loaf.jam`.
+
+### 3.4 The `#[slice]` macro
+
+With the `macros` feature (off by default), `sandwich::slice` turns an
+inherent `impl` block into a slice. It is the counterpart of a TS slice
+object, whose handlers sit on the object itself.
+
+```rust
+#[slice(name = "greeter", depends(Users), allow(GREET))]
+impl Greeter {
+    #[on(events::READY)]
+    async fn ready(self: Arc<Self>, cx: Ctx) -> Result<(), Error> { .. }
+
+    #[on(GREET)]
+    async fn greet(self: Arc<Self>, cx: Ctx, prev: String) -> Result<String, Error> { .. }
+}
+```
+
+**What it generates.** The `impl` block is kept as written (minus the
+macro's own attributes), plus an `impl sandwich::Slice` whose `name` returns
+the `name` argument and whose `register` calls, in order: `r.depends(..)` for
+each dependency, `r.allow(..)`, `r.ignore(..)`, one `r.on(..)` or
+`r.on_signal(..)` per `#[on]`, and finally each `#[register]` method. That is
+exactly the hand-written form, so the macro adds no runtime behaviour.
+
+**`#[slice(..)]` arguments**
+
+| Argument | Meaning |
+| --- | --- |
+| `name = EXPR` | Required. Any `&str` expression, for example a `const`. |
+| `depends(ITEM, ..)` | Repeatable. A string literal is `Dependency::name`; a path is a slice type, `Dependency::slice::<T>()`; a call chain starting with `on(..)`, `on_name(..)`, `rules()`, `one_of(..)`, `name(..)` or `slice::<T>()` is that `Dependency` builder; anything else must convert `Into<Dependency>`. |
+| `allow(KEY, ..)` | Repeatable. `Registrar::allow` (§6). |
+| `ignore(KEY, ..)` | Repeatable. `Registrar::ignore` (§6). |
+
+**Methods**
+
+- `#[on(KEY)]` registers the method. Its arguments pick the kind:
+  `(self: Arc<Self>, cx: Ctx<A>)` is a signal handler and
+  `(self: Arc<Self>, cx: Ctx<A>, prev: T)` an event handler. A method can
+  carry several `#[on]`s.
+- `#[register]` marks `fn x(self: &Arc<Self>, r: &mut Registrar<Self>)`. It
+  runs at the end of the generated `register`, for anything the arguments
+  can't express.
+- Other methods, constructors and associated items are left untouched.
+- Generic `impl` blocks are supported; the generated `impl Slice` copies the
+  generics and `where` clause.
+
+**Compile-time errors** (each pinned by a trybuild test): a missing `name`, an
+unknown argument, use on anything other than an inherent `impl` block, a
+handler whose receiver isn't `self: Arc<Self>` (`&self` can't work: handler
+futures must own their data), a handler with the wrong number of arguments,
+and the same key handled twice. Errors are reported next to the user's
+`impl` block, which is still compiled, so the macro's message is the one that
+shows. A key whose type doesn't match the method's signature is reported by
+the compiler at the method.
+
+**Limits.** The generated code refers to the engine as `::sandwich`, so the
+crate must be a dependency under that name. A slice whose name is only known
+at runtime (like the tests' `TestSlice`) implements `Slice` by hand. Both
+kinds can be mixed in one `Jam`.
 
 ---
 
@@ -528,6 +625,7 @@ slices; `Error` covers everything at runtime. Both are `Clone`, `Send`,
 | `RecursionLimit { event, depth }` | Nesting went past `MAX_DEPTH` |
 | `SliceNotFound(name)` | Returned by `Error::missing` |
 | `NotReady(what)` | A slice resource isn't available (for example a DB before connect or after close) |
+| `ContextMissing(type_name)` | `Loaf::try_context::<T>()` found no `T` on the `Jam` (§3.3) |
 | `Load(Arc<LoadError>)` | A `LoadError` converted with `?` (`From<LoadError> for Error`) |
 | `Custom(source)` | An error from slice code that is not yet attributed |
 
@@ -578,7 +676,9 @@ warning.
   poisoned lock is recovered, never unwrapped.
 - A single `Loaf` can be cloned freely and used from many tasks at once. A
   stress test runs 200 concurrent `execute` calls.
-- The `sandwich` crate has **no dependencies**: it uses only `std`.
+- The `sandwich` crate has **no dependencies**: it uses only `std`. The
+  optional `macros` feature adds the `sandwich-macros` proc-macro crate
+  (`syn`, `quote`, `proc-macro2`, compile time only).
 
 ---
 
@@ -591,12 +691,16 @@ pub use {Event, Signal, Key, events, Slice, Registrar, Ctx, Dependency, Dependen
          ResultExt, Source, BoxFuture, MAX_DEPTH};
 pub mod deps;   // normalise, check_required, check_normalised, sort_by_dependency_info, Normalised
 pub mod graph;  // TopologicalGraph, GraphError, AdjacencyError
+#[cfg(feature = "macros")]
+pub use sandwich_macros::slice;  // §3.4
 
 impl Jam {
     fn new(name) -> Self;                         fn name(&self) -> &str;
     fn slice<S: Slice>(self, s: S) -> Self;       fn slice_arc<S: Slice>(self, s: Arc<S>) -> Self;
     fn allow(self, impl Key) -> Self;             fn disallow(self, impl Key) -> Self;
     fn restrict(self, impl Key) -> Self;          fn unrestrict(self, impl Key) -> Self;
+    fn context<T: Send + Sync + 'static>(self, T) -> Self;
+    fn context_arc<T: Send + Sync + 'static>(self, Arc<T>) -> Self;
     async fn load(self) -> Result<(Loaf, LoadReport), LoadError>;
 }
 
@@ -624,6 +728,8 @@ impl Loaf {
     // introspection
     fn get<S: Slice>(&self) -> Option<Arc<S>>;                      // first loaded slice of type S
     fn get_named<S: Slice>(&self, name: &str) -> Option<Arc<S>>;    // None if missing or another type
+    fn context<T>(&self) -> Option<Arc<T>>;                         // app value from Jam::context
+    fn try_context<T>(&self) -> Result<Arc<T>, Error>;              // Err(ContextMissing)
     fn crumbs(&self) -> BTreeMap<&'static str, Vec<String>>;
     fn crumb(&self, impl Key) -> Option<Vec<String>>;
     fn crumb_by_name(&self, &str) -> Option<Vec<String>>;
@@ -641,7 +747,9 @@ them when `load()` finishes.
 
 ### 11.1 `sw-module1`, `sw-module2`, `sw-module3`
 
-These are the README complex example, one slice per crate.
+These are the README complex example, one slice per crate, each written
+with the `#[slice]` macro (§3.4). The `basic` example shows the hand-written
+form.
 
 - **`sw-module1`** owns `NEW_INITIALIZE: Signal` (`module1:initialize`) and
   `RANDOM_FUNCTION: Event<String>` (`module1:random-func`), and `allow`s both.
@@ -672,7 +780,37 @@ These are the README complex example, one slice per crate.
 `cargo run -p sandwich --example basic` prints `Initialize`, `Ready` and
 `Shutdown`.
 
-### 11.2 `sw-sea-orm`
+### 11.2 The `app` example
+
+`sandwich/examples/app.rs` shows §3.3 with three slices in one file, each
+written with the `#[slice]` macro (§3.4):
+
+- `Users` owns a list of users and the `USER_ADDED` signal. Its seed users
+  come from its constructor, and its user limit comes from the app-wide
+  `AppConfig`, read with `try_context` in `INITIALIZE`.
+- `Greeter` declares `depends(Users)`, a typed dependency. On `READY` it reads the
+  greeting from `AppConfig`, calls `Users` directly through
+  `cx.loaf.get::<Users>()`, and adds users, one of which hits the limit. It
+  also handles `USER_ADDED`.
+- `Audit` only listens to `USER_ADDED`, and reports during `SHUTDOWN`, before
+  `Users` shuts down.
+- `main` provides `AppConfig` with `Jam::context` and reads `Users` after
+  `start()`.
+
+`cargo run -p sandwich --example app` prints:
+
+```
+[users] limit 3 (from AppConfig), seeded alice, bob
+[greeter] Hello, alice!
+[greeter] Hello, bob!
+[greeter] welcome, dave!
+[greeter] could not add eve: user limit (3) reached
+[main] users: alice, bob, dave
+[audit] saw 1 new user(s)
+[users] shutting down with 3 users
+```
+
+### 11.3 `sw-sea-orm`
 
 This slice is named `sea-orm` and uses SeaORM 2.0.4. It is not in
 `default-members`.
@@ -697,7 +835,7 @@ Facts confirmed by tests:
 - SeaORM orders foreign keys itself, so `DB_SCHEMA` contribution order doesn't
   matter.
 
-### 11.3 `sw-notes`
+### 11.4 `sw-notes`
 
 This slice is named `notes`. It declares
 `Dependency::slice::<SeaOrmSlice>()` and `allow`s
@@ -742,7 +880,7 @@ This slice is named `notes`. It declares
 
 ## 13. Conformance tests
 
-Engine tests run under both tokio runtime flavours (`current_thread` and
+Engine and macro tests run under both tokio runtime flavours (`current_thread` and
 `multi_thread`) through the `dual!` macro. Each
 ported file lists, at its top, the jest cases it skips or adapts and why.
 
@@ -754,7 +892,13 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/loaf.rs` | `loaf.test.ts`, the failure policy in §4.4, typed dependencies, reverse shutdown |
 | `sandwich/tests/async_semantics.rs` | Concurrency in `all` and `emit_all`, strict ordering in `execute`, re-entrancy, the recursion limit, panic routing, type mismatches, running with no runtime, changing chains from inside handlers, a stress test |
 | `sandwich/tests/complex_example.rs` | The complex example, line by line, both in-process and from the compiled example binary |
-| `slices/sw-notes/tests/notes.rs` | §11.2–11.3: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
+| `sandwich/tests/app_example.rs` | The `app` example's output, line by line (§11.2) |
+| `sandwich/tests/context.rs` | App context (§3.3): reading it from `LOAD` and lifecycle handlers, missing values, replacement, shared `Arc`s; cross-slice `get` / `get_named`, including from `LOAD` and for failed slices |
+| `sandwich/tests/properties.rs` | Randomized, seeded invariants: the raw sort over 500 random DAGs and 500 random cycles; 150 random slice graphs per runtime flavour, checking load/failure partitioning, the cascade, crumb membership and order, reverse `SHUTDOWN`, that the lifecycle follows the crumbs, and that loading is deterministic |
+| `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |
+| `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4 |
+| `sandwich/tests/stability.rs` | Auto traits and `Send` futures, cancellation (dropped `execute` and `all` futures clean up), concurrent `push` / `lock` / `clear` / `execute` without deadlock, a 2,000-handler chain, nesting just under `MAX_DEPTH`, nested error attribution, early stop in `condition`, `emit_all` error order, panics in `LOAD` and in handlers, repeated lifecycles |
+| `slices/sw-notes/tests/notes.rs` | §11.3–11.4: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
 
 Run them with `cargo test` (engine and module slices) or `cargo test
 --workspace` (all crates).

@@ -1,0 +1,5 @@
+error: #[slice] goes on an inherent `impl MySlice { .. }` block, not a trait impl
+ --> tests/ui/trait_impl.rs:8:6
+  |
+8 | impl Clone for S {
+  |      ^^^^^

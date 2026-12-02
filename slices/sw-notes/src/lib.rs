@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use sandwich::{Dependency, Event, Registrar, ResultExt, Slice};
+use sandwich::{slice, Ctx, Error, Event, ResultExt};
 use sea_orm::{ActiveModelTrait, SchemaBuilder, Set};
 use sw_sea_orm::{SeaOrmSlice, DB_READY, DB_SCHEMA};
 
@@ -16,29 +16,27 @@ pub const NOTE_CREATED: Event<note::Model> = Event::new("notes:created");
 
 pub struct NotesSlice;
 
-impl Slice for NotesSlice {
-    fn name(&self) -> &str {
-        "notes"
+#[slice(name = "notes", depends(SeaOrmSlice), allow(NOTE_CREATED))]
+impl NotesSlice {
+    /// Contribute the `note` entity to the schema waterfall.
+    #[on(DB_SCHEMA)]
+    async fn schema(self: Arc<Self>, _cx: Ctx, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+        Ok(b.register(note::Entity))
     }
 
-    fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.depends(Dependency::slice::<SeaOrmSlice>())
-            .allow(NOTE_CREATED);
-        r.on(DB_SCHEMA, |_s, _cx, b: SchemaBuilder| async move {
-            Ok(b.register(note::Entity))
-        });
-        r.on_signal(DB_READY, |_s, cx| async move {
-            let db = SeaOrmSlice::from_loaf(&cx.loaf)?;
-            let n = note::ActiveModel {
-                title: Set("hello".into()),
-                body: Set("from a slice".into()),
-                ..Default::default()
-            }
-            .insert(&db)
-            .await
-            .handler_err()?;
-            cx.loaf.execute(NOTE_CREATED, n, ()).await?;
-            Ok(())
-        });
+    /// Seed one note, and let other slices see it through `NOTE_CREATED`.
+    #[on(DB_READY)]
+    async fn seed(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
+        let db = SeaOrmSlice::from_loaf(&cx.loaf)?;
+        let n = note::ActiveModel {
+            title: Set("hello".into()),
+            body: Set("from a slice".into()),
+            ..Default::default()
+        }
+        .insert(&db)
+        .await
+        .handler_err()?;
+        cx.loaf.execute(NOTE_CREATED, n, ()).await?;
+        Ok(())
     }
 }

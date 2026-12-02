@@ -1,0 +1,658 @@
+# sandwich-rs guide
+
+How to set up sandwich-rs and build an application out of slices. For the
+exact rules behind each feature, follow the links to the
+[specification](specifications.md).
+
+## Contents
+
+1. [What you are building](#1-what-you-are-building)
+2. [Setup](#2-setup)
+3. [Your first app](#3-your-first-app)
+4. [Writing slices](#4-writing-slices)
+5. [Events and signals](#5-events-and-signals)
+6. [The lifecycle](#6-the-lifecycle)
+7. [Dependencies and ordering](#7-dependencies-and-ordering)
+8. [Crumbs: which events are active](#8-crumbs-which-events-are-active)
+9. [App config and talking to other slices](#9-app-config-and-talking-to-other-slices)
+10. [Slice state](#10-slice-state)
+11. [Errors](#11-errors)
+12. [Adding handlers at runtime](#12-adding-handlers-at-runtime)
+13. [Organising slice crates](#13-organising-slice-crates)
+14. [Testing slices](#14-testing-slices)
+15. [Runtimes](#15-runtimes)
+16. [Troubleshooting](#16-troubleshooting)
+
+---
+
+## 1. What you are building
+
+A sandwich-rs app is a set of **slices**, which are independent modules, run
+by an engine called the **`Loaf`**.
+
+- A slice handles **events** by name: the built-in lifecycle events
+  (`INITIALIZE`, `READY`, `SHUTDOWN`, …) and any custom events slices
+  define.
+- Slices declare **dependencies** ("run me after the database slice"). For
+  every event, the engine sorts the slices that handle it into an ordered
+  chain.
+- Running an event runs its chain in order. In a **waterfall event** each
+  handler gets the previous handler's result; in a **signal** every handler
+  gets the same input.
+- You configure the app with a **`Jam`**, which lists slices and settings,
+  and turn it into a `Loaf` with `load()`.
+
+Slices are ordinary Rust crates or modules compiled into your app. There is
+no plugin loading at runtime.
+
+---
+
+## 2. Setup
+
+### 2.1 Requirements
+
+- Rust **1.85** or later (2021 edition).
+- An async executor for your `main`. The examples use
+  [tokio](https://tokio.rs). The engine itself has no dependencies and works
+  with any executor (see [§15](#15-runtimes)).
+
+### 2.2 Add the dependency
+
+The crates aren't on crates.io; use them from git:
+
+```toml
+[dependencies]
+sandwich = { git = "https://github.com/Azerothian/sandwich-rs", features = ["macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+Or as a path dependency, if you vendor the repository:
+
+```toml
+sandwich = { path = "../sandwich-rs/sandwich", features = ["macros"] }
+```
+
+### 2.3 Features
+
+| Feature | Default | What it adds |
+| --- | --- | --- |
+| `macros` | off | The `#[slice]` attribute macro (`sandwich::slice`). It pulls in `syn` and `quote` at compile time only. Without it, you write `impl Slice` by hand ([§4.2](#42-by-hand)). |
+
+The guide uses the macro. Every macro example has an equivalent hand-written
+form.
+
+---
+
+## 3. Your first app
+
+```rust
+use std::sync::Arc;
+use sandwich::{events, slice, Ctx, Error, Jam};
+
+pub struct Hello;
+
+#[slice(name = "hello")]
+impl Hello {
+    #[on(events::INITIALIZE)]
+    async fn init(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+        println!("hello from a slice");
+        Ok(())
+    }
+
+    #[on(events::SHUTDOWN)]
+    async fn shutdown(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+        println!("goodbye");
+        Ok(())
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Error> {
+    // 1. configure and load
+    let (loaf, report) = Jam::new("my-app").slice(Hello).load().await?;
+    for f in &report.failures {
+        eprintln!("{} did not load: {}", f.slice, f.error);
+    }
+
+    // 2. run: INITIALIZE, then READY
+    loaf.start().await?;
+
+    // ... your app runs here, for example until Ctrl-C ...
+
+    // 3. stop: SHUTDOWN
+    loaf.shutdown().await
+}
+```
+
+The three steps are always the same:
+
+1. **`Jam::new(..)…load()`** builds every slice, checks dependencies and
+   builds the event chains. It returns the `Loaf` and a `LoadReport`. A slice
+   that can't load (a missing dependency, for example) is listed in
+   `report.failures`, and the rest of the app still loads.
+2. **`loaf.start()`** emits `INITIALIZE`, then `READY`.
+3. **`loaf.shutdown()`** emits `SHUTDOWN`, with dependents first.
+
+The repository has runnable versions:
+
+```sh
+cargo run -p sandwich --example basic     # one slice, written by hand
+cargo run -p sandwich --example complex   # three slice crates, custom events
+cargo run -p sandwich --example app       # config, cross-slice access, the macro
+cargo run -p sw-notes --example notes     # a SeaORM database slice
+```
+
+---
+
+## 4. Writing slices
+
+### 4.1 With `#[slice]`
+
+Put `#[slice(..)]` on an `impl` block of your slice type, and mark handler
+methods with `#[on(KEY)]`:
+
+```rust
+#[slice(name = "pricing", allow(PRICE, ORDER_PLACED, TAXED))]
+impl Pricing {
+    // (self, cx, prev) -> next: a waterfall event handler
+    #[on(PRICE)]
+    async fn base(self: Arc<Self>, _cx: Ctx, price: u32) -> Result<u32, Error> {
+        Ok(price + 100)
+    }
+
+    // (self, cx): a signal handler
+    #[on(ORDER_PLACED)]
+    async fn log_order(self: Arc<Self>, cx: Ctx<Order>) -> Result<(), Error> {
+        println!("order {} for {}", cx.args.id, cx.args.total);
+        Ok(())
+    }
+}
+```
+
+Rules for handler methods:
+
+- The receiver is **`self: Arc<Self>`**, not `&self`. Handler futures must
+  own their data, and an `Arc` clone is cheap.
+- **Two arguments after `self`** (`cx, prev`) make an event handler; **one**
+  (`cx`) makes a signal handler.
+- `cx: Ctx<A>` gives you `cx.loaf`, a handle to the engine, and `cx.args`,
+  the call's shared arguments as an `Arc<A>`.
+- Return `Result<_, sandwich::Error>`.
+- Other methods and constructors in the same block are left alone.
+
+`#[slice(..)]` arguments:
+
+| Argument | Example | Meaning |
+| --- | --- | --- |
+| `name` (required) | `name = "pricing"` or `name = NAME` | The slice's unique name |
+| `depends(..)` | `depends(Inventory, "audit")` | Dependencies ([§7](#7-dependencies-and-ordering)) |
+| `allow(..)` | `allow(PRICE)` | Activate custom events ([§8](#8-crumbs-which-events-are-active)) |
+| `ignore(..)` | `ignore(events::READY)` | Leave this slice out of an event |
+
+For anything the arguments can't express, a `#[register]` method gets the raw
+`Registrar` at the end of registration:
+
+```rust
+#[register]
+fn extra(self: &Arc<Self>, r: &mut Registrar<Self>) {
+    r.on_signal(events::SHUTDOWN, |me, _cx| async move { Ok(()) });
+}
+```
+
+Full macro reference: [spec §3.4](specifications.md#34-the-slice-macro).
+
+### 4.2 By hand
+
+The macro generates an `impl Slice`. Writing it yourself is equivalent, and
+it's the way to go for slices whose name is only known at runtime:
+
+```rust
+impl Slice for DiscountsByHand {
+    fn name(&self) -> &str {
+        "discounts-by-hand"
+    }
+
+    fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
+        r.depends(Dependency::slice::<Pricing>());
+        r.on(PRICE, |_me, _cx, price: u32| async move { Ok(price * 90 / 100) });
+    }
+}
+```
+
+`Registrar` has `on` (events), `on_signal` (signals), `depends`, `allow` and
+`ignore`. Closures and `Self::method` paths both work as handlers. Both styles
+can be mixed in one app.
+
+---
+
+## 5. Events and signals
+
+Events are typed keys. Define each one once, as a `pub const` in the crate
+that owns it:
+
+```rust
+use sandwich::{Event, Signal};
+
+// waterfall: a u32 flows through every handler
+pub const PRICE: Event<u32> = Event::new("shop:price");
+
+// waterfall with shared args: every handler also sees a &Region
+pub const TAXED: Event<u32, Region> = Event::new("shop:taxed");
+
+// signal: every handler gets the same Order
+pub const ORDER_PLACED: Signal<Order> = Signal::new("shop:order-placed");
+```
+
+Names must be unique across the app. Prefixing them with the crate
+(`shop:price`) is a good habit.
+
+| | `Event<T, A>` | `Signal<A>` |
+| --- | --- | --- |
+| Use when | handlers build up or transform a value | handlers react to something |
+| Handler | `(self, cx: Ctx<A>, prev: T) -> Result<T, Error>` | `(self, cx: Ctx<A>) -> Result<(), Error>` |
+| Run with | `execute`, `condition`, `all` | `emit`, `emit_all` |
+
+Running them from anywhere you have a `Loaf` (in `main`, or `cx.loaf` in a
+handler):
+
+```rust
+// waterfall: pricing adds 100, then discounts takes 10%
+let price = loaf.execute(PRICE, 1000, ()).await?;               // 990
+
+// with args
+let taxed = loaf.execute(TAXED, 1000, Region { rate_percent: 10 }).await?;
+
+// stop at the first result that matches
+let first_over = loaf.condition(PRICE, |p| *p > 1000, 1000, ()).await?;  // 1100
+
+// every handler gets the start value, concurrently; results in chain order
+let each = loaf.all(PRICE, 1000, ()).await?;                    // [1100, 900]
+
+// signals
+loaf.emit(ORDER_PLACED, Order { id: 7, total: 990 }).await?;     // in order
+loaf.emit_all(ORDER_PLACED, order).await?;                      // concurrently
+```
+
+If no slice handles an event, `execute` returns the start value and `emit`
+returns `Ok(())`. A handler may call `cx.loaf.execute(..)` itself, up to 64
+levels deep. See [spec §7](specifications.md#7-chain-execution).
+
+---
+
+## 6. The lifecycle
+
+| Event | Emitted by | Typical use |
+| --- | --- | --- |
+| `events::LOAD` | `load()`, once per slice, in input order | Cheap setup that needs no other slice |
+| `events::INITIALIZE` | `start()` / `initialize()` | Connect to things, build state, register schemas |
+| `events::READY` | `start()` / `ready()` | Everything is initialised: start work, talk to other slices |
+| `events::SHUTDOWN` | `shutdown()` | Release resources. Runs **dependents first**. |
+| `events::UNCAUGHT_ERROR` | a failing `initialize` / `ready` | Report startup failures ([§11](#11-errors)) |
+| `events::UNHANDLED_REJECTION` | a panicking handler | Report panics |
+
+Order inside each event follows dependencies ([§7](#7-dependencies-and-ordering)).
+`SHUTDOWN` runs in the reverse order, so a slice can still use what it depends
+on while it shuts down. For example, a slice that depends on the database
+slice can flush to the database before the connection closes.
+
+`start()` can be called again after `shutdown()`; the handlers simply run
+again.
+
+---
+
+## 7. Dependencies and ordering
+
+Declare dependencies in `#[slice(depends(..))]` (or `r.depends(..)`):
+
+```rust
+#[slice(
+    name = "reports",
+    depends(Pricing),                              // by type: Pricing must load; runs before me
+    depends("audit"),                              // by name: the same, without a crate dependency
+    depends(on(PRICE).optional_after(["cache"])),  // only for PRICE: "cache" runs after me, if loaded
+    depends(one_of(["postgres", "sqlite"])),       // at least one must load (no ordering)
+)]
+impl Reports {}
+```
+
+| Form | Required? | Orders? |
+| --- | --- | --- |
+| `Type` / `"name"` | yes | yes, before me, for every event |
+| `on(EV).required_before([..])` / `.required_after([..])` | yes | for `EV` only |
+| `on(EV).optional_before([..])` / `.optional_after([..])` | no | for `EV` only, if present |
+| `rules().required_before([..])` and friends | as named | for every event |
+| `one_of([..])` | at least one | no |
+
+- **Typed vs named.** `depends(Pricing)` catches typos at compile time but
+  makes your crate depend on `Pricing`'s crate. `depends("pricing")` keeps
+  the crates independent.
+- **Missing dependencies don't crash the app.** The slice that needs them
+  goes into `report.failures`, and so does every slice that needs *that*
+  slice. Everything else loads.
+- **Cycles** are configuration bugs: `load()` returns
+  `Err(LoadError::Cycle(..))` naming the slices involved.
+- **Ties** keep the order you listed slices in the `Jam`.
+
+To see the result, `loaf.crumbs()` maps each event to its ordered slice
+names, and `loaf.sorted_slice_names()` gives the overall order.
+
+Exact rules: [spec §5](specifications.md#5-dependency-system).
+
+---
+
+## 8. Crumbs: which events are active
+
+An event only gets a chain (a "crumb") if it is **allowed**. Like the
+original sandwich, custom events are **denied by default**: if nothing allows
+`PRICE`, handlers for it are registered but never run.
+
+The crate that owns an event normally allows it, which allows it for every
+slice:
+
+```rust
+#[slice(name = "pricing", allow(PRICE, ORDER_PLACED))]
+```
+
+The app can also adjust the list on the `Jam`:
+
+```rust
+let (loaf, _) = Jam::new("app")
+    .allow(PRICE)              // activate an event
+    .restrict(DEBUG)           // never activate this one, even if a slice allows it
+    .disallow(events::READY)   // remove an event, built-ins included
+    .slice(Pricing)
+    .load()
+    .await?;
+```
+
+A slice can leave itself out of one event with `ignore(KEY)`.
+
+If a handler never runs, check this first ([§16](#16-troubleshooting)). See
+[spec §6](specifications.md#6-crumb-system).
+
+---
+
+## 9. App config and talking to other slices
+
+### 9.1 Config from `main`
+
+Put app-wide values on the `Jam`, one per type:
+
+```rust
+pub struct AppConfig {
+    pub currency: String,
+}
+
+let (loaf, _) = Jam::new("store")
+    .context(AppConfig { currency: "AUD".into() })
+    .slice(Inventory::new(5))
+    .slice(Checkout)
+    .load()
+    .await?;
+```
+
+Read it in any handler:
+
+```rust
+let config = cx.loaf.try_context::<AppConfig>()?;   // Arc<AppConfig>, or Err(ContextMissing)
+let maybe = cx.loaf.context::<AppConfig>();          // Option<Arc<AppConfig>>
+```
+
+Context is read-only and available from the first `LOAD` handler on. For
+shared mutable state, provide something with interior mutability
+(`Mutex<..>`, atomics), or use `Jam::context_arc(arc)` to keep a handle in
+`main` too.
+
+Config that only one slice needs is simpler as a constructor argument:
+`Inventory::new(5)`.
+
+### 9.2 Calling another slice directly
+
+`cx.loaf.get::<T>()` returns the loaded slice of type `T`, and you call its
+methods:
+
+```rust
+#[slice(name = "checkout", depends(Inventory))]
+impl Checkout {
+    #[on(events::READY)]
+    async fn ready(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
+        let config = cx.loaf.try_context::<AppConfig>()?;
+        let inventory = cx.loaf.get::<Inventory>().ok_or(Error::missing("inventory"))?;
+        inventory.take(2)?;
+        println!("sold 2, prices in {}", config.currency);
+        Ok(())
+    }
+}
+```
+
+Declare the dependency too (`depends(Inventory)`), so `Inventory` is
+initialised first and shut down last. `main` can use `loaf.get::<T>()` the
+same way. `get_named::<T>("name")` picks one instance when there are several
+of the same type.
+
+### 9.3 Talking through events
+
+When the caller shouldn't know who listens, the owner defines an event and
+emits it. Any slice that knows the key can handle it:
+
+```rust
+// in the inventory crate
+pub const STOCK_LOW: Signal<String> = Signal::new("inventory:stock-low");
+// … somewhere in Inventory:  cx.loaf.emit(STOCK_LOW, item).await?;
+
+// in any other crate
+#[on(STOCK_LOW)]
+async fn reorder(self: Arc<Self>, cx: Ctx<String>) -> Result<(), Error> { /* ... */ Ok(()) }
+```
+
+Use direct calls for queries and commands with one obvious receiver, and
+events for notifications and for extension points. Waterfall events are the
+tool for letting several slices contribute to one value; `sw-sea-orm` uses
+one to collect database entities from every slice. See
+`sandwich/examples/app.rs` for both styles together.
+
+---
+
+## 10. Slice state
+
+Handlers get `Arc<Self>`, so state lives in the slice behind interior
+mutability:
+
+```rust
+pub struct Counter {
+    seen: AtomicUsize,           // counters, flags
+    first: OnceLock<String>,     // set once, during INITIALIZE
+    users: Mutex<Vec<String>>,   // anything else
+}
+```
+
+**Never hold a `std::sync::Mutex` guard across an `.await`.** Copy what you
+need out of the lock, or scope the guard in a block that ends before the
+`.await`:
+
+```rust
+{
+    let mut users = self.users.lock().unwrap();
+    users.push(name.clone());
+}                                   // guard dropped here
+cx.loaf.emit(USER_ADDED, name).await?;
+```
+
+Holding it would make the future non-`Send`, which the compiler rejects, and
+can deadlock if another handler needs the same lock.
+
+---
+
+## 11. Errors
+
+There are two error types:
+
+- **`LoadError`**, while loading. Per-slice problems land in
+  `report.failures`. Only a dependency cycle makes `load()` itself fail.
+- **`Error`**, at runtime, from handlers and engine calls. `?` converts a
+  `LoadError` into an `Error`.
+
+**Returning errors from handlers.** Wrap foreign errors with `handler_err()`;
+the engine records which event and slice they came from:
+
+```rust
+use sandwich::ResultExt;
+
+let port: u16 = s.parse().handler_err()?;
+let row = model.insert(&db).await.handler_err()?;
+return Err(Error::msg("out of stock"));
+```
+
+Callers can recover the original with
+`err.source_error()?.downcast_ref::<DbErr>()`.
+
+**Startup failures.** If an `INITIALIZE` or `READY` handler fails, every
+`UNCAUGHT_ERROR` handler runs, and then `start()` returns the error. Slices
+that already started aren't stopped for you, but you still hold the `Loaf`:
+
+```rust
+#[slice(name = "reporter")]
+impl Reporter {
+    #[on(events::UNCAUGHT_ERROR)]
+    async fn report(self: Arc<Self>, cx: Ctx<Error>) -> Result<(), Error> {
+        eprintln!("startup failed: {}", cx.args);
+        Ok(())
+    }
+}
+
+// in main
+if let Err(e) = loaf.start().await {
+    eprintln!("start failed: {e}");
+    loaf.shutdown().await?;
+}
+```
+
+**Panics** in handlers are caught. They become `Error::HandlerPanicked`, run
+`UNHANDLED_REJECTION` handlers, and stop that chain like any error. One bad
+slice never takes the engine down.
+
+**Inspecting load failures:**
+
+```rust
+for f in &report.failures {
+    match &f.error {
+        LoadError::MissingDependency { dependency, .. } => eprintln!("{} needs {dependency}", f.slice),
+        other => eprintln!("{}: {other}", f.slice),
+    }
+}
+```
+
+Full table: [spec §8](specifications.md#8-errors).
+
+---
+
+## 12. Adding handlers at runtime
+
+Slices register at load time, but the `Loaf` also accepts free-standing
+handlers afterwards:
+
+```rust
+loaf.push(PRICE, "rounding", |_cx, p: u32| async move { Ok(p / 10 * 10) })?;  // at the end
+loaf.unshift(PRICE, "first", |_cx, p: u32| async move { Ok(p) })?;            // at the start
+loaf.push_signal(ORDER_PLACED, "audit", |cx| async move { Ok(()) })?;
+
+loaf.lock(PRICE);     // freeze the chain: push / unshift / clear do nothing
+loaf.unlock(PRICE);
+loaf.clear(PRICE);    // remove every handler
+```
+
+Changes apply to the next call; a call that is already running keeps the
+chain it started with. Runtime handlers skip the allow list.
+
+---
+
+## 13. Organising slice crates
+
+A typical workspace:
+
+```text
+my-app/
+├── Cargo.toml          # workspace
+├── app/                # binary: builds the Jam, provides config, runs the loaf
+└── slices/
+    ├── db/             # owns the connection and the DB_* events
+    ├── users/          # depends on db
+    └── http/           # depends on users
+```
+
+Guidelines:
+
+- **One slice per crate** (or per module in small apps). The crate exports
+  the slice type and the events it owns.
+- **The owner of an event defines and `allow`s it.** Other crates import the
+  constant.
+- **Depend on crates only for what you call.** If you only need ordering, use
+  a string dependency (`depends("db")`) and skip the crate dependency.
+- **Keep `main` thin:** read config, build the `Jam`, `load`, `start`, wait,
+  `shutdown`.
+
+The repository's `slices/` directory follows this layout. `sw-sea-orm` and
+`sw-notes` show a database slice and a feature slice that contributes to it.
+
+---
+
+## 14. Testing slices
+
+Load only the slices under test, and replace their dependencies with small
+test slices:
+
+```rust
+#[tokio::test]
+async fn checkout_sells_stock() {
+    let (loaf, report) = Jam::new("test")
+        .context(AppConfig { currency: "AUD".into() })
+        .slice(Inventory::new(5))
+        .slice(Checkout)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty());
+
+    loaf.start().await.unwrap();
+    assert!(loaf.get::<Inventory>().unwrap().take(4).is_err());   // 2 already sold
+}
+```
+
+Useful checks:
+
+- `report.failures` / `report.failure("name")` for dependency wiring.
+- `loaf.crumb(EVENT)` for the handler order of an event.
+- `loaf.execute(..)` / `loaf.emit(..)` to drive a single event without the
+  whole lifecycle.
+- To capture output, give the slice an output sink in its constructor, as
+  `sw-module1`'s `with_output` does.
+
+---
+
+## 15. Runtimes
+
+The engine never spawns tasks and uses no runtime APIs, so any executor can
+drive it: tokio, smol, async-std, or a test executor. `all()` and
+`emit_all()` run their handlers concurrently **on the calling task**, with
+no parallelism across threads. For CPU-heavy work, a handler can hand off
+itself (for example `tokio::task::spawn_blocking`).
+
+Your *handlers* may still need a specific runtime. `sw-sea-orm` needs tokio
+because sqlx does its I/O on it.
+
+---
+
+## 16. Troubleshooting
+
+| Symptom | Likely cause |
+| --- | --- |
+| A handler never runs | The event isn't allowed ([§8](#8-crumbs-which-events-are-active)), the slice `ignore`s it, or the slice failed to load (check `report.failures`). `loaf.crumbs()` shows what is active. |
+| A slice is missing at runtime | It is in `report.failures`: a missing dependency, a duplicate name, or a failing `LOAD` handler. |
+| `load()` returns `Err(Cycle)` | Two slices depend on each other, possibly through one event's rules. The error lists the slices involved. |
+| `EventTypeMismatch` | Two `Event`/`Signal` constants share a name with different types. Define each event once and import it. |
+| `ContextMissing` | `try_context::<T>()` but `main` never called `.context(T)` on the `Jam`. |
+| `RecursionLimit` | Handlers call `execute` / `emit` on each other in a loop deeper than 64 levels. |
+| "future cannot be sent between threads safely" | A handler holds a `Mutex` guard (or another non-`Send` value) across an `.await` ([§10](#10-slice-state)). |
+| `#[slice]` says "a handler takes `self: Arc<Self>`" | Change `&self` to `self: Arc<Self>`. |
+| `cannot find attribute slice` | Enable the `macros` feature on the `sandwich` dependency. |
+| Wrong order in a chain | Add or fix `depends(..)`. Without rules, slices keep their `Jam` order. `loaf.crumb(EVENT)` shows the order. |

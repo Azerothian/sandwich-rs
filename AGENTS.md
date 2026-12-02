@@ -1,8 +1,9 @@
 # AGENTS.md
 
 A Rust workspace that ports the sandwich execution model. Behaviour is
-specified in [`docs/specifications.md`](docs/specifications.md). Keep it in
-step with the code. The original plan is [`docs/sandwich-rs.md`](docs/sandwich-rs.md),
+specified in [`docs/specifications.md`](docs/specifications.md), and the user
+guide is [`docs/guide.md`](docs/guide.md). Keep both in step with the code;
+the guide's snippets should compile against the current API. The original plan is [`docs/sandwich-rs.md`](docs/sandwich-rs.md),
 and the overview is in [`README.md`](README.md).
 
 ## Commands
@@ -12,12 +13,13 @@ Use the rustup toolchain (stable, 1.85 or later). On this machine
 commands with `PATH="$HOME/.cargo/bin:$PATH"` or call `~/.cargo/bin/cargo`.
 
 ```sh
-cargo build                     # sandwich + sw-module1..3 (default-members)
+cargo build                     # sandwich, sandwich-macros, sw-module1..3 (default-members)
 cargo test                      # same, fast
 cargo test --workspace          # also sw-sea-orm / sw-notes (pulls in sqlx)
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p sandwich --example complex
+cargo run -p sandwich --example app
 cargo run -p sw-notes --example notes
 ```
 
@@ -25,7 +27,14 @@ cargo run -p sw-notes --example notes
 
 - `sandwich` has no dependencies and stays runtime-agnostic: no spawning, no
   timers, no runtime APIs. tokio is a dev-dependency only (tests, examples).
-  Justify any new dependency. `sandwich` never depends on SeaORM.
+  The one exception is `sandwich-macros` behind the optional `macros`
+  feature, which stays **off by default**. Justify any new dependency.
+  `sandwich` never depends on SeaORM.
+- `#[slice]` must expand to exactly what a hand-written `impl Slice` would
+  do: no hidden runtime behaviour. Its compile errors are pinned by
+  trybuild in `sandwich-macros/tests/ui`; after changing a message, run
+  `TRYBUILD=overwrite cargo test -p sandwich-macros` and review the
+  `.stderr` diffs.
 - Never hold a lock across `.await`. `clippy::await_holding_lock` is denied
   for the whole workspace. Snapshot chains, then release the lock.
 - Never panic on one bad slice. A bad slice goes into `LoadReport::failures`

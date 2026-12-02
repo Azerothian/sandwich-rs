@@ -1,0 +1,5 @@
+error: #[slice] goes on an `impl` block of the slice type: `impl MySlice { .. }`
+ --> tests/ui/on_struct.rs:6:1
+  |
+6 | struct S;
+  | ^^^^^^

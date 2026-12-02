@@ -1,0 +1,11 @@
+error: `events::INITIALIZE` is handled twice
+  --> tests/ui/duplicate_key.rs:14:10
+   |
+14 |     #[on(events::INITIALIZE)]
+   |          ^^^^^^
+
+error: first handled here
+ --> tests/ui/duplicate_key.rs:9:10
+  |
+9 |     #[on(events::INITIALIZE)]
+  |          ^^^^^^

@@ -46,3 +46,9 @@ pub use error::{CycleError, Error, LoadError, ResultExt, Source};
 pub use event::{events, Event, Key, Signal};
 pub use loaf::{Jam, LoadReport, Loaf, SliceFailure, MAX_DEPTH};
 pub use slice::{Ctx, Registrar, Slice};
+
+/// Write a slice as an `impl` block with `#[on(KEY)]` handlers.
+///
+/// Needs the `macros` feature. See the `sandwich-macros` crate docs.
+#[cfg(feature = "macros")]
+pub use sandwich_macros::slice;

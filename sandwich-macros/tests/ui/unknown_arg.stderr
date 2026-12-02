@@ -1,0 +1,5 @@
+error: unknown argument: expected `name = ..`, `depends(..)`, `allow(..)` or `ignore(..)`
+ --> tests/ui/unknown_arg.rs:7:21
+  |
+7 | #[slice(name = "s", requires("x"))]
+  |                     ^^^^^^^^

@@ -1,0 +1,5 @@
+error: a handler takes `self: Arc<Self>`, not `&self` or `self`: the engine needs futures that own their data
+  --> tests/ui/ref_self.rs:10:19
+   |
+10 |     async fn init(&self, _cx: Ctx) -> Result<(), Error> {
+   |                   ^

@@ -1,0 +1,7 @@
+error: #[slice] needs a name: `#[slice(name = "my-slice")]`
+ --> tests/ui/missing_name.rs:7:1
+  |
+7 | #[slice(depends("x"))]
+  | ^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `slice` (in Nightly builds, run with -Z macro-backtrace for more info)

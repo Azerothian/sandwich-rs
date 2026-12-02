@@ -7,9 +7,15 @@ order the handlers, and chained (waterfall) execution where each handler gets
 the previous handler's result.
 
 Slices are ordinary Rust crates linked in at compile time. There are no DLLs
-and no FFI. The behaviour is specified in
-[`docs/specifications.md`](docs/specifications.md); the original design plan
-is [`docs/sandwich-rs.md`](docs/sandwich-rs.md).
+and no FFI.
+
+**Documentation:**
+
+- [`docs/guide.md`](docs/guide.md): setup and how to use the library (start
+  here).
+- [`docs/specifications.md`](docs/specifications.md): the exact behaviour and
+  API.
+- [`docs/sandwich-rs.md`](docs/sandwich-rs.md): the original design plan.
 
 **Spec pin:** sandwich `1.1.1`, commit `223a80a` (the last commit before
 upstream's v2 rewrite). The Rust tests port that commit's jest suites.
@@ -17,6 +23,7 @@ upstream's v2 rewrite). The Rust tests port that commit's jest suites.
 | Crate | What it is |
 | --- | --- |
 | [`sandwich`](sandwich) | The engine: `Jam`, `Loaf`, `Slice`, `Event<T, A>`, `Signal<A>`, dependencies. No dependencies: it runs on any executor. |
+| [`sandwich-macros`](sandwich-macros) | The `#[slice]` attribute macro, re-exported as `sandwich::slice` with the `macros` feature (off by default). |
 | [`slices/sw-module1..3`](slices) | The README "complex example" slices. |
 | [`slices/sw-sea-orm`](slices/sw-sea-orm) | A slice that owns a SeaORM connection. Other slices add entities through the `sea-orm:schema` waterfall. |
 | [`slices/sw-notes`](slices/sw-notes) | An app slice on top of `sw-sea-orm`, plus `examples/notes.rs`. |
@@ -26,12 +33,15 @@ upstream's v2 rewrite). The Rust tests port that commit's jest suites.
 ```toml
 # slices/my-slice/Cargo.toml
 [dependencies]
-sandwich = { path = "../../sandwich" }
+sandwich = { path = "../../sandwich", features = ["macros"] }
 ```
+
+With the `macros` feature, a slice is an `impl` block. Each `#[on(KEY)]`
+method is a handler, and the `#[slice(..)]` arguments declare the rest:
 
 ```rust
 use std::sync::Arc;
-use sandwich::{events, Dependency, Event, Registrar, Slice};
+use sandwich::{events, slice, Ctx, Error, Event};
 
 /// A waterfall: each handler gets the previous handler's String.
 /// The crate that defines an event owns its value type.
@@ -39,28 +49,37 @@ pub const GREET: Event<String> = Event::new("my-slice:greet");
 
 pub struct MySlice;
 
-impl Slice for MySlice {
-    fn name(&self) -> &str { "my-slice" }
+#[slice(
+    name = "my-slice",
+    depends(OtherSlice),   // OtherSlice must be loaded, and runs before me
+    allow(GREET),          // crumbs are deny-by-default; this allows GREET for every slice
+)]
+impl MySlice {
+    /// `(self, cx)`: a signal handler. Lifecycle events are signals.
+    #[on(events::INITIALIZE)]
+    async fn init(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
+        let s = cx.loaf.execute(GREET, "hi".to_string(), ()).await?;
+        println!("{s}");
+        Ok(())
+    }
 
-    fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        // OtherSlice must be loaded, and runs before me for every event.
-        r.depends(Dependency::slice::<OtherSlice>())
-        // Crumbs are deny-by-default (as in sandwich). Allowing a custom
-        // event here allows it for every slice.
-         .allow(GREET);
-
-        // Lifecycle events are signals: no value flows through them.
-        r.on_signal(events::INITIALIZE, |_me, cx| async move {
-            let s = cx.loaf.execute(GREET, "hi".to_string(), ()).await?;
-            println!("{s}");
-            Ok(())
-        });
-        r.on(GREET, |_me, _cx, prev: String| async move {
-            Ok(format!("{prev} from my-slice"))
-        });
+    /// `(self, cx, prev)`: an event handler that returns the next value.
+    #[on(GREET)]
+    async fn greet(self: Arc<Self>, _cx: Ctx, prev: String) -> Result<String, Error> {
+        Ok(format!("{prev} from my-slice"))
     }
 }
 ```
+
+`depends(..)` takes a slice type (`OtherSlice`), a name (`"other"`), or a
+builder such as `on(EV).required_before(["x"])` or `one_of(["a", "b"])`.
+`ignore(KEY)` leaves this slice out of a crumb, and a `#[register]` method can
+add anything the arguments can't express. The full rules are in
+[spec §3.4](docs/specifications.md#34-the-slice-macro).
+
+Without the feature, implement `Slice` by hand: `name` plus a `register` that
+calls `r.depends(..)`, `r.allow(..)`, `r.on(..)` and `r.on_signal(..)`. That
+is exactly what the macro generates; `examples/basic.rs` shows it.
 
 The app depends on the slice crates, lists them in a `Jam`, and loads it.
 Input order matters: `LOAD` runs in that order, and it breaks ties in the
@@ -75,18 +94,22 @@ loaf.shutdown().await?;   // in reverse dependency order
 
 Handlers get owned `Arc<Self>` and a `Ctx { loaf, args }`, so their futures
 are `'static + Send`. Keep slice state behind the slice's own `Mutex` or
-atomics. To reach another slice, use `loaf.get::<OtherSlice>()`. Wrap foreign
+atomics. To reach another slice, use `cx.loaf.get::<OtherSlice>()`. For
+app-wide config, provide it on the `Jam` with `.context(AppConfig { .. })` and
+read it in any handler with `cx.loaf.try_context::<AppConfig>()?`. The `app`
+example shows both. Wrap foreign
 errors with `.handler_err()?` (`sandwich::ResultExt`).
 
 ## Running the examples
 
 ```sh
-cargo run -p sandwich --example basic
+cargo run -p sandwich --example basic     # a slice written by hand
 cargo run -p sandwich --example complex
+cargo run -p sandwich --example app       # cross-slice access + app config
 cargo run -p sw-notes --example notes     # builds sqlx; not in default-members
 ```
 
-`cargo build` and `cargo test` cover the engine and the module slices. Use
+`cargo build` and `cargo test` cover the engine, the macro and the module slices. Use
 `cargo test --workspace` to include the SeaORM crates.
 
 ## Deviations from upstream

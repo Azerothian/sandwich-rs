@@ -7,8 +7,15 @@ license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
+[features]
+# `#[slice]` attribute macro (re-exported as `sandwich::slice`). Off by
+# default so the engine itself has no dependencies.
+macros = ["dep:sandwich-macros"]
+
 [dependencies]
-# none: the engine is runtime-agnostic (std only)
+# The engine is runtime-agnostic and uses only std. The one optional
+# dependency is the proc-macro crate behind the `macros` feature.
+sandwich-macros = { workspace = true, optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "macros", "rt-multi-thread", "test-util"] }

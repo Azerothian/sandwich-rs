@@ -182,3 +182,33 @@ pub fn idx(list: &[String], s: &str) -> usize {
         .position(|x| x == s)
         .unwrap_or_else(|| panic!("`{s}` not in {list:?}"))
 }
+
+/// Run the compiled example `name` and return its stdout lines, or `None`
+/// if it isn't built (plain `cargo test` builds examples; `--test x` does
+/// not). The test binary's location differs between cargo versions, so look
+/// upward for the profile directory that holds `examples/`.
+pub fn run_example(name: &str) -> Option<Vec<String>> {
+    let exe = std::env::current_exe().ok()?;
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let bin = exe
+        .ancestors()
+        .map(|d| d.join("examples").join(&file))
+        .find(|p| p.is_file());
+    let Some(bin) = bin else {
+        eprintln!("skipping: examples/{file} not built (run plain `cargo test`)");
+        return None;
+    };
+    let out = std::process::Command::new(&bin).output().ok()?;
+    assert!(
+        out.status.success(),
+        "{name} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    Some(
+        String::from_utf8(out.stdout)
+            .expect("utf-8 output")
+            .lines()
+            .map(str::to_string)
+            .collect(),
+    )
+}

@@ -2,20 +2,11 @@
 
 use std::sync::Arc;
 
-use sandwich::{Registrar, Slice};
+use sandwich::{slice, Ctx, Error};
 use sw_module1::{stdout, Output, NEW_INITIALIZE, RANDOM_FUNCTION};
 
 pub struct Module3 {
     out: Output,
-}
-
-impl Module3 {
-    pub fn new() -> Self {
-        Self::with_output(stdout())
-    }
-    pub fn with_output(out: Output) -> Self {
-        Module3 { out }
-    }
 }
 
 impl Default for Module3 {
@@ -24,21 +15,27 @@ impl Default for Module3 {
     }
 }
 
-impl Slice for Module3 {
-    fn name(&self) -> &str {
-        "module3"
+#[slice(name = "module3")]
+impl Module3 {
+    pub fn new() -> Self {
+        Self::with_output(stdout())
     }
 
-    fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on_signal(NEW_INITIALIZE, |s, _cx| async move {
-            (s.out)("[module3](NewEvents.Initialize)".into());
-            Ok(())
-        });
-        r.on(RANDOM_FUNCTION, |s, _cx, prev: String| async move {
-            (s.out)(format!(
-                "  [module3](NewEvents.RandomFunction) - prevResult {prev}"
-            ));
-            Ok("module3".to_string())
-        });
+    pub fn with_output(out: Output) -> Self {
+        Module3 { out }
+    }
+
+    #[on(NEW_INITIALIZE)]
+    async fn new_initialize(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+        (self.out)("[module3](NewEvents.Initialize)".into());
+        Ok(())
+    }
+
+    #[on(RANDOM_FUNCTION)]
+    async fn random_function(self: Arc<Self>, _cx: Ctx, prev: String) -> Result<String, Error> {
+        (self.out)(format!(
+            "  [module3](NewEvents.RandomFunction) - prevResult {prev}"
+        ));
+        Ok("module3".to_string())
     }
 }

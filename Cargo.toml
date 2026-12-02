@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "sandwich",
+    "sandwich-macros",
     "slices/sw-module1",
     "slices/sw-module2",
     "slices/sw-module3",
@@ -12,6 +13,7 @@ members = [
 # Use `cargo test --workspace` to include them.
 default-members = [
     "sandwich",
+    "sandwich-macros",
     "slices/sw-module1",
     "slices/sw-module2",
     "slices/sw-module3",
@@ -26,6 +28,7 @@ publish = false
 
 [workspace.dependencies]
 sandwich = { path = "sandwich" }
+sandwich-macros = { path = "sandwich-macros" }
 sw-module1 = { path = "slices/sw-module1" }
 sw-module2 = { path = "slices/sw-module2" }
 sw-module3 = { path = "slices/sw-module3" }

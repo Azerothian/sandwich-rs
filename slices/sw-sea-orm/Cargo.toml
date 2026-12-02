@@ -12,7 +12,7 @@ publish.workspace = true
 schema-sync = ["sea-orm/schema-sync"]
 
 [dependencies]
-sandwich = { workspace = true }
+sandwich = { workspace = true, features = ["macros"] }
 # Postgres/MySQL: add "sqlx-postgres" / "sqlx-mysql" and "runtime-tokio-rustls".
 sea-orm = { workspace = true }
 

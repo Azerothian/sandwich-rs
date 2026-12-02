@@ -36,6 +36,9 @@ pub enum Error {
     SliceNotFound(String),
     /// A resource a slice owns is not available yet (or any more).
     NotReady(String),
+    /// `Loaf::try_context` found no value of this type. Provide one with
+    /// `Jam::context`.
+    ContextMissing(&'static str),
     /// Loading failed (only a dependency cycle does that).
     Load(Arc<LoadError>),
     /// An error raised by slice code that is not attributed to an event yet.
@@ -174,6 +177,9 @@ impl fmt::Display for Error {
             }
             Error::SliceNotFound(name) => write!(f, "slice `{name}` is not loaded"),
             Error::NotReady(what) => write!(f, "{what} is not ready"),
+            Error::ContextMissing(ty) => {
+                write!(f, "no `{ty}` context was provided to the Jam")
+            }
             Error::Load(e) => write!(f, "{e}"),
             Error::Custom(source) => write!(f, "{source}"),
         }

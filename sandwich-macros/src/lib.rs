@@ -1,0 +1,318 @@
+//! The `#[slice]` attribute macro for [sandwich](../sandwich).
+//!
+//! Put it on an inherent `impl` block of a slice type. It keeps the block as
+//! written and generates the `impl sandwich::Slice` for it: `name` from the
+//! arguments, and a `register` that declares the dependencies, crumb rules
+//! and every `#[on(KEY)]` handler.
+//!
+//! ```ignore
+//! use std::sync::Arc;
+//! use sandwich::{events, slice, Ctx, Error};
+//!
+//! pub struct Greeter;
+//!
+//! #[slice(name = "greeter", depends(Users), allow(GREET))]
+//! impl Greeter {
+//!     #[on(events::READY)]                       // (self, cx): a signal
+//!     async fn ready(self: Arc<Self>, cx: Ctx) -> Result<(), Error> { Ok(()) }
+//!
+//!     #[on(GREET)]                               // (self, cx, prev): an event
+//!     async fn greet(self: Arc<Self>, _cx: Ctx, prev: String) -> Result<String, Error> {
+//!         Ok(format!("{prev}!"))
+//!     }
+//! }
+//! ```
+//!
+//! # Arguments
+//!
+//! - `name = EXPR` (required): the slice name, any `&str` expression.
+//! - `depends(..)` (repeatable): each item becomes a `Dependency`.
+//!   - a string literal, `"x"`, is a dependency by name;
+//!   - a path, `Users`, is a typed dependency, `Dependency::slice::<Users>()`;
+//!   - a call starting with `on(..)`, `on_name(..)`, `rules()`, `one_of(..)`,
+//!     `name(..)` or `slice::<T>()` is a `Dependency` builder;
+//!   - anything else must convert into a `Dependency`.
+//! - `allow(KEY, ..)` / `ignore(KEY, ..)` (repeatable): crumb rules.
+//!
+//! # Methods
+//!
+//! - `#[on(KEY)]` registers the method as a handler. Two non-`self`
+//!   arguments, `(cx, prev)`, make it an event handler (`Registrar::on`);
+//!   one, `(cx)`, a signal handler (`Registrar::on_signal`). The receiver
+//!   must be `self: Arc<Self>`. A method may carry several `#[on]`s.
+//! - `#[register]` marks `fn x(self: &Arc<Self>, r: &mut Registrar<Self>)`,
+//!   called at the end of the generated `register` for anything the
+//!   arguments can't express.
+//! - Methods without these attributes are left alone.
+//!
+//! The generated code names the engine as `::sandwich`, so the crate must be
+//! a dependency under that name.
+
+use proc_macro::TokenStream;
+use proc_macro2::{Span, TokenStream as TokenStream2};
+use quote::{quote, quote_spanned, ToTokens};
+use syn::meta::ParseNestedMeta;
+use syn::parse::Parser;
+use syn::punctuated::Punctuated;
+use syn::spanned::Spanned;
+use syn::{Error, Expr, FnArg, ImplItem, ItemImpl, ReceiverKind, Signature, Token, Type};
+
+/// See the [crate docs](crate).
+#[proc_macro_attribute]
+pub fn slice(args: TokenStream, input: TokenStream) -> TokenStream {
+    match expand(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+#[derive(Default, Clone)]
+struct Args {
+    name: Option<Expr>,
+    depends: Vec<Expr>,
+    allow: Vec<Expr>,
+    ignore: Vec<Expr>,
+}
+
+fn list(meta: &ParseNestedMeta) -> syn::Result<Vec<Expr>> {
+    let content;
+    syn::parenthesized!(content in meta.input);
+    Ok(Punctuated::<Expr, Token![,]>::parse_terminated(&content)?
+        .into_iter()
+        .collect())
+}
+
+fn parse_args(tokens: TokenStream2) -> syn::Result<Args> {
+    let mut args = Args::default();
+    let parser = syn::meta::parser(|meta| {
+        if meta.path.is_ident("name") {
+            if args.name.is_some() {
+                return Err(meta.error("`name` is given twice"));
+            }
+            args.name = Some(meta.value()?.parse()?);
+        } else if meta.path.is_ident("depends") {
+            args.depends.extend(list(&meta)?);
+        } else if meta.path.is_ident("allow") {
+            args.allow.extend(list(&meta)?);
+        } else if meta.path.is_ident("ignore") {
+            args.ignore.extend(list(&meta)?);
+        } else {
+            return Err(meta.error(
+                "unknown argument: expected `name = ..`, `depends(..)`, `allow(..)` or `ignore(..)`",
+            ));
+        }
+        Ok(())
+    });
+    parser.parse2(tokens)?;
+    Ok(args)
+}
+
+const BUILDERS: [&str; 6] = ["on", "on_name", "rules", "one_of", "name", "slice"];
+
+/// Prefix a bare `on(..)` / `rules()` / … at the root of a builder chain with
+/// `::sandwich::Dependency::`.
+fn qualify(e: Expr) -> Expr {
+    match e {
+        Expr::MethodCall(mut m) => {
+            *m.receiver = qualify(*m.receiver);
+            Expr::MethodCall(m)
+        }
+        Expr::Call(mut c) => {
+            if let Expr::Path(p) = &*c.func {
+                if p.qself.is_none() && p.path.leading_colon.is_none() && p.path.segments.len() == 1
+                {
+                    let seg = &p.path.segments[0];
+                    if BUILDERS.contains(&seg.ident.to_string().as_str()) {
+                        c.func = Box::new(syn::parse_quote!(::sandwich::Dependency::#seg));
+                    }
+                }
+            }
+            Expr::Call(c)
+        }
+        other => other,
+    }
+}
+
+fn dependency(e: Expr) -> TokenStream2 {
+    let span = e.span();
+    match e {
+        Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_)) => {
+            quote_spanned!(span=> ::sandwich::Dependency::name(#lit))
+        }
+        Expr::Path(p) if p.qself.is_none() => {
+            let path = p.path;
+            quote_spanned!(span=> ::sandwich::Dependency::slice::<#path>())
+        }
+        other => {
+            let e = qualify(other);
+            quote_spanned!(span=> ::core::convert::Into::<::sandwich::Dependency>::into(#e))
+        }
+    }
+}
+
+fn is_arc(ty: &Type) -> bool {
+    matches!(ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Arc"))
+}
+
+/// `true` for an event handler, `false` for a signal handler.
+fn handler_kind(sig: &Signature) -> syn::Result<bool> {
+    match sig.inputs.first() {
+        Some(FnArg::Receiver(r)) if matches!(&r.kind, ReceiverKind::Typed(_, ty) if is_arc(ty)) => {
+        }
+        Some(FnArg::Receiver(r)) => {
+            return Err(Error::new(
+                r.span(),
+                "a handler takes `self: Arc<Self>`, not `&self` or `self`: \
+                 the engine needs futures that own their data",
+            ))
+        }
+        _ => {
+            return Err(Error::new(
+                sig.ident.span(),
+                "a handler takes `self: Arc<Self>` as its first argument",
+            ))
+        }
+    }
+    match sig.inputs.len() {
+        2 => Ok(false),
+        3 => Ok(true),
+        _ => Err(Error::new(
+            sig.inputs.span(),
+            "a handler takes `(self: Arc<Self>, cx: Ctx<A>)` for a signal \
+             or `(self: Arc<Self>, cx: Ctx<A>, prev: T)` for an event",
+        )),
+    }
+}
+
+fn push_err(errors: &mut Option<Error>, e: Error) {
+    match errors {
+        Some(all) => all.combine(e),
+        None => *errors = Some(e),
+    }
+}
+
+fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> {
+    let mut imp: ItemImpl = syn::parse2(input).map_err(|e| {
+        Error::new(
+            e.span(),
+            "#[slice] goes on an `impl` block of the slice type: `impl MySlice { .. }`",
+        )
+    })?;
+    // From here on, errors are collected and reported next to the impl block
+    // (with the macro's own attributes stripped), so the rest of the user's
+    // code is still compiled and the macro's error is the one that shows.
+    let mut errors: Option<Error> = None;
+    if let Some((path, _)) = &imp.trait_ {
+        push_err(
+            &mut errors,
+            Error::new(
+                path.span(),
+                "#[slice] goes on an inherent `impl MySlice { .. }` block, not a trait impl",
+            ),
+        );
+    }
+    let args = parse_args(args).unwrap_or_else(|e| {
+        push_err(&mut errors, e);
+        Args::default()
+    });
+    let name = args.name.clone();
+    if name.is_none() && errors.is_none() {
+        push_err(
+            &mut errors,
+            Error::new(
+                Span::call_site(),
+                "#[slice] needs a name: `#[slice(name = \"my-slice\")]`",
+            ),
+        );
+    }
+
+    let mut handlers = Vec::new();
+    let mut extras = Vec::new();
+    let mut seen: Vec<(String, Span)> = Vec::new();
+    for item in &mut imp.items {
+        let ImplItem::Fn(f) = item else { continue };
+        let mut ons = Vec::new();
+        let mut is_register = false;
+        f.attrs.retain(|a| {
+            if a.path().is_ident("on") {
+                ons.push(a.clone());
+                false
+            } else if a.path().is_ident("register") {
+                is_register = true;
+                false
+            } else {
+                true
+            }
+        });
+        if is_register {
+            let ident = &f.sig.ident;
+            extras.push(quote_spanned!(ident.span()=> Self::#ident(&self, r);));
+        }
+        if ons.is_empty() {
+            continue;
+        }
+        let kind = match handler_kind(&f.sig) {
+            Ok(k) => k,
+            Err(e) => {
+                push_err(&mut errors, e);
+                continue;
+            }
+        };
+        let ident = &f.sig.ident;
+        for attr in ons {
+            let key: Expr = match attr.parse_args() {
+                Ok(k) => k,
+                Err(e) => {
+                    push_err(&mut errors, e);
+                    continue;
+                }
+            };
+            let text = key.to_token_stream().to_string().replace(' ', "");
+            if let Some((_, first)) = seen.iter().find(|(t, _)| *t == text) {
+                let mut e = Error::new(key.span(), format!("`{text}` is handled twice"));
+                e.combine(Error::new(*first, "first handled here"));
+                push_err(&mut errors, e);
+                continue;
+            }
+            seen.push((text, key.span()));
+            handlers.push(if kind {
+                quote_spanned!(ident.span()=> r.on(#key, Self::#ident);)
+            } else {
+                quote_spanned!(ident.span()=> r.on_signal(#key, Self::#ident);)
+            });
+        }
+    }
+    if let Some(e) = errors {
+        let e = e.to_compile_error();
+        return Ok(quote! { #imp #e });
+    }
+    let name = name.expect("checked above");
+
+    let deps = args.depends.into_iter().map(dependency);
+    let allow = args.allow;
+    let ignore = args.ignore;
+    let self_ty = &imp.self_ty;
+    let (impl_generics, _, where_clause) = imp.generics.split_for_impl();
+
+    Ok(quote! {
+        #imp
+
+        impl #impl_generics ::sandwich::Slice for #self_ty #where_clause {
+            fn name(&self) -> &str {
+                #name
+            }
+
+            #[allow(unused_variables)]
+            fn register(
+                self: ::std::sync::Arc<Self>,
+                r: &mut ::sandwich::Registrar<Self>,
+            ) {
+                #( r.depends(#deps); )*
+                #( r.allow(#allow); )*
+                #( r.ignore(#ignore); )*
+                #( #handlers )*
+                #( #extras )*
+            }
+        }
+    })
+}

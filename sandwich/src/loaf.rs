@@ -41,7 +41,11 @@ pub struct Jam {
     slices: Vec<Arc<dyn DynSlice>>,
     allow: Vec<&'static str>,
     restricted: Vec<&'static str>,
+    contexts: Contexts,
 }
+
+/// App-provided values, one per type (sandwich's `loaf.jam`).
+type Contexts = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
 fn push_unique(list: &mut Vec<&'static str>, name: &'static str) {
     if !list.contains(&name) {
@@ -57,7 +61,28 @@ impl Jam {
             slices: Vec::new(),
             allow: events::ALL.to_vec(),
             restricted: Vec::new(),
+            contexts: HashMap::new(),
         }
+    }
+
+    /// Provide an app-wide value that every slice can read with
+    /// [`Loaf::context`] (sandwich slices read the jam through `loaf.jam`).
+    /// There is one value per type; providing the same type again replaces
+    /// it. Values are read-only: use interior mutability for shared state.
+    ///
+    /// ```
+    /// # use sandwich::Jam;
+    /// struct AppConfig { greeting: String }
+    /// let jam = Jam::new("app").context(AppConfig { greeting: "hi".into() });
+    /// ```
+    pub fn context<T: Send + Sync + 'static>(self, value: T) -> Self {
+        self.context_arc(Arc::new(value))
+    }
+
+    /// [`Jam::context`] for a value the app keeps a handle to.
+    pub fn context_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
+        self.contexts.insert(TypeId::of::<T>(), value);
+        self
     }
 
     /// Add a slice. Input order matters: `LOAD` runs in it, and it breaks
@@ -159,6 +184,7 @@ struct State {
 
 struct Inner {
     name: String,
+    contexts: Contexts,
     state: RwLock<State>,
 }
 
@@ -184,7 +210,7 @@ impl std::fmt::Debug for Loaf {
 type Pred<'a, T> = dyn FnMut(&T) -> bool + Send + 'a;
 
 impl Loaf {
-    fn empty(name: String) -> Self {
+    fn empty(name: String, contexts: Contexts) -> Self {
         let mut state = State::default();
         for (name, ty) in [
             (events::LOAD.name(), event_type_of::<Signal>()),
@@ -205,6 +231,7 @@ impl Loaf {
         Loaf {
             inner: Arc::new(Inner {
                 name,
+                contexts,
                 state: RwLock::new(state),
             }),
             depth: 0,
@@ -222,6 +249,24 @@ impl Loaf {
     /// The jam's name.
     pub fn name(&self) -> &str {
         &self.inner.name
+    }
+
+    /// The app-provided value of type `T` (see [`Jam::context`]), or `None`.
+    /// Available from the first `LOAD` handler on; it never changes.
+    pub fn context<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.inner
+            .contexts
+            .get(&TypeId::of::<T>())?
+            .clone()
+            .downcast::<T>()
+            .ok()
+    }
+
+    /// Like [`Loaf::context`], but a missing value is an
+    /// [`Error::ContextMissing`], ready for `?` in a handler.
+    pub fn try_context<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.context::<T>()
+            .ok_or(Error::ContextMissing(std::any::type_name::<T>()))
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {
@@ -634,8 +679,9 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
         slices,
         mut allow,
         restricted,
+        contexts,
     } = jam;
-    let loaf = Loaf::empty(name);
+    let loaf = Loaf::empty(name, contexts);
     let mut failures: Vec<SliceFailure> = Vec::new();
     let mut toasts: Vec<Toast> = Vec::new();
 
