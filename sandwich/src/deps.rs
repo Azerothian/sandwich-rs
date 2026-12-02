@@ -1,11 +1,13 @@
 //! The dependency model, its normalisation and the per-crumb sort.
 //! Ported from sandwich's `kitchen.ts`.
 
-use crate::error::{CycleError, Error};
-use crate::event::Event;
+use std::any::TypeId;
+
+use crate::error::{CycleError, LoadError};
+use crate::event::Key;
 use crate::graph::{GraphError, TopologicalGraph};
 
-/// One entry of [`crate::Slice::dependencies`].
+/// A dependency rule, declared with [`crate::Registrar::depends`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dependency {
     /// `"name"`: `name` must be loaded and runs **before** me, for every event.
@@ -15,6 +17,13 @@ pub enum Dependency {
     OneOf(Vec<String>),
     /// A full rule set, optionally scoped to one event.
     Info(DependencyInfo),
+    /// Like [`Dependency::Name`], but names the slice by its Rust type.
+    /// `load()` resolves it to the name of the first loaded slice of that
+    /// type. Build it with [`Dependency::slice`].
+    Slice {
+        type_id: TypeId,
+        type_name: &'static str,
+    },
 }
 
 /// Before / after / incompatible lists. `before: [X]` means X runs first;
@@ -69,8 +78,17 @@ impl Dependency {
         Dependency::OneOf(names(options))
     }
 
-    /// Rules that apply only to `event`.
-    pub fn on<T, A>(event: Event<T, A>) -> DependencyInfo {
+    /// `name` shorthand, naming the slice by type: it must be loaded and runs
+    /// before me, for every event.
+    pub fn slice<S: crate::Slice>() -> Self {
+        Dependency::Slice {
+            type_id: TypeId::of::<S>(),
+            type_name: std::any::type_name::<S>(),
+        }
+    }
+
+    /// Rules that apply only to `event` (an `Event` or a `Signal`).
+    pub fn on(event: impl Key) -> DependencyInfo {
         DependencyInfo {
             event: Some(event.name().to_string()),
             ..DependencyInfo::default()
@@ -145,12 +163,16 @@ pub struct Normalised {
 /// `slice`), and every `"name"` is gathered into one trailing
 /// `{ module_name: slice, required: { before: [...] } }` entry. Unlike TS,
 /// `oneOf` groups are kept apart as requirements only (plan §9 Q3).
+/// `Dependency::Slice` entries should be resolved to names first; any left
+/// over are treated as names equal to their type name.
 pub fn normalise(slice: &str, deps: Vec<Dependency>) -> Normalised {
     let mut out = Normalised::default();
     let mut plain = Vec::new();
     for d in deps {
         match d {
             Dependency::Name(n) => plain.push(n),
+            // unresolved here: keep the type name, so it reads as missing
+            Dependency::Slice { type_name, .. } => plain.push(type_name.to_string()),
             Dependency::OneOf(o) => out.one_of.push(o),
             Dependency::Info(mut i) => {
                 i.module_name.get_or_insert_with(|| slice.to_string());
@@ -180,11 +202,11 @@ pub fn check_required<S: AsRef<str>>(
     loaded: &[S],
     required: &[String],
     one_of: &[Vec<String>],
-) -> Result<(), Error> {
+) -> Result<(), LoadError> {
     let has = |n: &str| loaded.iter().any(|l| l.as_ref() == n);
     for r in required {
         if !has(r) {
-            return Err(Error::MissingDependency {
+            return Err(LoadError::MissingDependency {
                 slice: slice.to_string(),
                 dependency: r.clone(),
             });
@@ -192,7 +214,7 @@ pub fn check_required<S: AsRef<str>>(
     }
     for group in one_of {
         if !group.iter().any(|o| has(o)) {
-            return Err(Error::MissingOneOf {
+            return Err(LoadError::MissingOneOf {
                 slice: slice.to_string(),
                 options: group.clone(),
             });
@@ -207,7 +229,7 @@ pub fn check_normalised<S: AsRef<str>>(
     slice: &str,
     loaded: &[S],
     deps: &Normalised,
-) -> Result<(), Error> {
+) -> Result<(), LoadError> {
     for i in &deps.infos {
         check_required(slice, loaded, &i.required.before, &[])?;
         check_required(slice, loaded, &i.required.after, &[])?;
@@ -224,7 +246,7 @@ pub fn sort_by_dependency_info<S: AsRef<str>>(
     module_names: &[S],
     infos: &[DependencyInfo],
     event: Option<&str>,
-) -> Result<Vec<String>, Error> {
+) -> Result<Vec<String>, LoadError> {
     for i in infos {
         let slice = i.module_name.as_deref().unwrap_or("");
         check_required(slice, module_names, &i.required.before, &[])?;
@@ -269,7 +291,7 @@ pub fn sort_by_dependency_info<S: AsRef<str>>(
     let name = |i: &usize| module_names[*i].as_ref().to_string();
     match g.topological_sort() {
         Ok(order) => Ok(order.iter().map(name).collect()),
-        Err(GraphError::Adjacency(e)) => Err(Error::Cycle(CycleError {
+        Err(GraphError::Adjacency(e)) => Err(LoadError::Cycle(CycleError {
             event: event.map(str::to_string),
             sorted: e.result.iter().map(name).collect(),
             unsorted: e.missing_vertices.iter().map(name).collect(),

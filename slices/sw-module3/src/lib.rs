@@ -30,11 +30,11 @@ impl Slice for Module3 {
     }
 
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(NEW_INITIALIZE, |s, _loaf, (), _| async move {
+        r.on_signal(NEW_INITIALIZE, |s, _cx| async move {
             (s.out)("[module3](NewEvents.Initialize)".into());
             Ok(())
         });
-        r.on(RANDOM_FUNCTION, |s, _loaf, prev: String, _| async move {
+        r.on(RANDOM_FUNCTION, |s, _cx, prev: String| async move {
             (s.out)(format!(
                 "  [module3](NewEvents.RandomFunction) - prevResult {prev}"
             ));

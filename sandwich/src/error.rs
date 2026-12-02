@@ -1,37 +1,22 @@
-//! Error type shared by the engine and by slice handlers.
+//! Errors: [`Error`] at runtime, [`LoadError`] while loading slices.
 
 use std::fmt;
 use std::sync::Arc;
 
-/// A boxed error source that can be shared between the caller and
-/// `UNCAUGHT_ERROR` handlers.
+/// A shared error source. It lets the lifecycle hand the same error to
+/// `UNCAUGHT_ERROR` handlers and still return it.
 pub type Source = Arc<dyn std::error::Error + Send + Sync + 'static>;
 
-/// Every error sandwich-rs produces.
-///
-/// `Error` is `Clone` (sources sit behind an `Arc`), so the lifecycle can hand
-/// the same error to `UNCAUGHT_ERROR` handlers and still return it.
+/// Errors from running handlers and using a loaded [`crate::Loaf`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub enum Error {
-    /// A required dependency is not loaded. Display matches sandwich:
-    /// `Missing required dependency - X`.
-    MissingDependency { slice: String, dependency: String },
-    /// No option of a `oneOf` is loaded. Display matches sandwich:
-    /// `Missing at least one of the required dependencies - a, b`.
-    MissingOneOf { slice: String, options: Vec<String> },
-    /// A second slice used a name that is already loaded.
-    DuplicateSlice(String),
-    /// A slice registered two handlers for the same event.
-    DuplicateHandler { slice: String, event: &'static str },
-    /// The same event name is used with two different `Event<T, A>` types.
+    /// The same event name is used with two different key types.
     EventTypeMismatch {
         event: &'static str,
         expected: &'static str,
         found: &'static str,
     },
-    /// The dependency graph of a crumb (or of the slice list) has a cycle.
-    Cycle(CycleError),
     /// A handler returned an error.
     Handler {
         event: &'static str,
@@ -45,20 +30,45 @@ pub enum Error {
         slice: String,
         message: String,
     },
-    /// Re-entrant `execute` went deeper than [`crate::MAX_DEPTH`].
+    /// Re-entrant calls went deeper than [`crate::MAX_DEPTH`].
     RecursionLimit { event: &'static str, depth: usize },
-    /// `all()` was called outside a tokio runtime.
-    NoRuntime,
-    /// `load()` was called twice.
-    AlreadyLoaded,
-    /// `loaf.get(name)` found no slice of that name and type.
+    /// A slice looked up with `loaf.get` is not loaded.
     SliceNotFound(String),
     /// A resource a slice owns is not available yet (or any more).
     NotReady(String),
-    /// An error raised by slice code that has not been attributed to an event
-    /// yet. The engine turns it into [`Error::Handler`] when it leaves a
-    /// handler.
+    /// Loading failed (only a dependency cycle does that).
+    Load(Arc<LoadError>),
+    /// An error raised by slice code that is not attributed to an event yet.
+    /// The engine turns it into [`Error::Handler`] when it leaves a handler.
     Custom(Source),
+}
+
+/// Why a slice did not load, or (for [`LoadError::Cycle`]) why `load()`
+/// failed.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum LoadError {
+    /// Display matches sandwich: `Missing required dependency - X`.
+    MissingDependency { slice: String, dependency: String },
+    /// Display matches sandwich:
+    /// `Missing at least one of the required dependencies - a, b`.
+    MissingOneOf { slice: String, options: Vec<String> },
+    /// A second slice used a name that is already loaded.
+    DuplicateSlice(String),
+    /// A slice registered two handlers for the same event.
+    DuplicateHandler { slice: String, event: &'static str },
+    /// The slice's handler disagrees with the event's existing key type.
+    EventTypeMismatch {
+        event: &'static str,
+        expected: &'static str,
+        found: &'static str,
+    },
+    /// `Slice::register` panicked.
+    RegisterPanicked { slice: String, message: String },
+    /// The slice's `LOAD` handler failed or panicked.
+    LoadHandler(Error),
+    /// The dependency graph has a cycle. This fails the whole `load()`.
+    Cycle(CycleError),
 }
 
 /// A cycle found while sorting slices. Mirrors sandwich's `AdjacencyError`.
@@ -68,7 +78,7 @@ pub struct CycleError {
     pub event: Option<String>,
     /// Slices that were sorted before the cycle blocked progress.
     pub sorted: Vec<String>,
-    /// Slices left unsorted (they are on, or behind, a cycle).
+    /// Slices left unsorted (on, or behind, a cycle).
     pub unsorted: Vec<String>,
 }
 
@@ -83,7 +93,8 @@ impl std::error::Error for Message {}
 
 impl Error {
     /// Wrap any error from slice code, keeping it as the source so callers can
-    /// `downcast_ref` it later (for example to a `sea_orm::DbErr`).
+    /// `downcast_ref` it later (for example to a `sea_orm::DbErr`). See also
+    /// [`ResultExt::handler_err`].
     pub fn handler(e: impl std::error::Error + Send + Sync + 'static) -> Self {
         Error::Custom(Arc::new(e))
     }
@@ -93,7 +104,7 @@ impl Error {
         Error::Custom(Arc::new(Message(message.into())))
     }
 
-    /// `loaf.get(name)` came back empty.
+    /// A slice lookup came back empty.
     pub fn missing(slice: impl Into<String>) -> Self {
         Error::SliceNotFound(slice.into())
     }
@@ -119,21 +130,24 @@ impl Error {
     }
 }
 
+/// `.handler_err()` instead of `.map_err(Error::handler)`.
+///
+/// ```ignore
+/// let row = model.insert(&db).await.handler_err()?;
+/// ```
+pub trait ResultExt<T> {
+    fn handler_err(self) -> Result<T, Error>;
+}
+
+impl<T, E: std::error::Error + Send + Sync + 'static> ResultExt<T> for Result<T, E> {
+    fn handler_err(self) -> Result<T, Error> {
+        self.map_err(Error::handler)
+    }
+}
+
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::MissingDependency { dependency, .. } => {
-                write!(f, "Missing required dependency - {dependency}")
-            }
-            Error::MissingOneOf { options, .. } => write!(
-                f,
-                "Missing at least one of the required dependencies - {}",
-                options.join(", ")
-            ),
-            Error::DuplicateSlice(name) => write!(f, "duplicate slice name `{name}`"),
-            Error::DuplicateHandler { slice, event } => {
-                write!(f, "slice `{slice}` registered `{event}` twice")
-            }
             Error::EventTypeMismatch {
                 event,
                 expected,
@@ -142,7 +156,6 @@ impl fmt::Display for Error {
                 f,
                 "event `{event}` is registered as {expected}, but was used as {found}"
             ),
-            Error::Cycle(c) => write!(f, "{c}"),
             Error::Handler {
                 event,
                 slice,
@@ -159,11 +172,42 @@ impl fmt::Display for Error {
             Error::RecursionLimit { event, depth } => {
                 write!(f, "recursion limit ({depth}) reached executing `{event}`")
             }
-            Error::NoRuntime => f.write_str("no tokio runtime is running"),
-            Error::AlreadyLoaded => f.write_str("the loaf is already loaded"),
             Error::SliceNotFound(name) => write!(f, "slice `{name}` is not loaded"),
             Error::NotReady(what) => write!(f, "{what} is not ready"),
+            Error::Load(e) => write!(f, "{e}"),
             Error::Custom(source) => write!(f, "{source}"),
+        }
+    }
+}
+
+impl fmt::Display for LoadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LoadError::MissingDependency { dependency, .. } => {
+                write!(f, "Missing required dependency - {dependency}")
+            }
+            LoadError::MissingOneOf { options, .. } => write!(
+                f,
+                "Missing at least one of the required dependencies - {}",
+                options.join(", ")
+            ),
+            LoadError::DuplicateSlice(name) => write!(f, "duplicate slice name `{name}`"),
+            LoadError::DuplicateHandler { slice, event } => {
+                write!(f, "slice `{slice}` registered `{event}` twice")
+            }
+            LoadError::EventTypeMismatch {
+                event,
+                expected,
+                found,
+            } => write!(
+                f,
+                "event `{event}` is registered as {expected}, but was used as {found}"
+            ),
+            LoadError::RegisterPanicked { slice, message } => {
+                write!(f, "`register` of slice `{slice}` panicked: {message}")
+            }
+            LoadError::LoadHandler(e) => write!(f, "{e}"),
+            LoadError::Cycle(c) => write!(f, "{c}"),
         }
     }
 }
@@ -182,6 +226,17 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Handler { source, .. } | Error::Custom(source) => Some(&**source),
+            Error::Load(e) => Some(&**e),
+            _ => None,
+        }
+    }
+}
+
+impl std::error::Error for LoadError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            LoadError::LoadHandler(e) => Some(e),
+            LoadError::Cycle(c) => Some(c),
             _ => None,
         }
     }
@@ -189,8 +244,14 @@ impl std::error::Error for Error {
 
 impl std::error::Error for CycleError {}
 
-impl From<CycleError> for Error {
+impl From<CycleError> for LoadError {
     fn from(e: CycleError) -> Self {
-        Error::Cycle(e)
+        LoadError::Cycle(e)
+    }
+}
+
+impl From<LoadError> for Error {
+    fn from(e: LoadError) -> Self {
+        Error::Load(Arc::new(e))
     }
 }

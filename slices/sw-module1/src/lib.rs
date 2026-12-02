@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use sandwich::{events, ChainOptions, Event, Loaf, Registrar, Slice};
+use sandwich::{events, Event, Registrar, Signal, Slice};
 
-/// Fired (with `ignore_return`) from module1's `INITIALIZE` handler.
-pub const NEW_INITIALIZE: Event<()> = Event::new("module1:initialize");
+/// Emitted from module1's `INITIALIZE` handler.
+pub const NEW_INITIALIZE: Signal = Signal::new("module1:initialize");
 /// A waterfall of slice names.
 pub const RANDOM_FUNCTION: Event<String> = Event::new("module1:random-func");
 
@@ -44,30 +44,21 @@ impl Slice for Module1 {
         "module1"
     }
 
-    fn allow(&self) -> Vec<&'static str> {
-        vec![NEW_INITIALIZE.name(), RANDOM_FUNCTION.name()]
-    }
-
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(events::INITIALIZE, |_s, loaf: Loaf, (), _| async move {
-            // every handler receives the start value instead of the previous result
-            loaf.set_options(
-                NEW_INITIALIZE,
-                ChainOptions {
-                    ignore_return: true,
-                },
-            );
-            loaf.execute(NEW_INITIALIZE, (), ()).await
+        // under deny-by-default crumbs, the owner allows its events for all slices
+        r.allow(NEW_INITIALIZE).allow(RANDOM_FUNCTION);
+        r.on_signal(events::INITIALIZE, |_s, cx| async move {
+            cx.loaf.emit(NEW_INITIALIZE, ()).await
         });
-        r.on(NEW_INITIALIZE, |s, loaf: Loaf, (), _| async move {
+        r.on_signal(NEW_INITIALIZE, |s, cx| async move {
             (s.out)("[module1](NewEvents.Initialize) - start".into());
-            let result = loaf.execute(RANDOM_FUNCTION, "start".into(), ()).await?;
+            let result = cx.loaf.execute(RANDOM_FUNCTION, "start".into(), ()).await?;
             (s.out)(format!(
                 "[module1](NewEvents.Initialize) - execute(NewEvents.RandomFunction) - result {result}"
             ));
             Ok(())
         });
-        r.on(RANDOM_FUNCTION, |s, _loaf, prev: String, _| async move {
+        r.on(RANDOM_FUNCTION, |s, _cx, prev: String| async move {
             (s.out)(format!(
                 "  [module1](NewEvents.RandomFunction) - prevResult {prev}"
             ));

@@ -1,84 +1,129 @@
-//! The `Slice` trait and the `Registrar` slices declare their handlers with.
+//! The `Slice` trait, the handler context and the `Registrar` slices declare
+//! everything with.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::chains::{erase, EventType, Handler};
+use crate::chains::{AnyHandler, BoxFuture, EventType, Handler};
 use crate::deps::Dependency;
-use crate::error::Error;
-use crate::event::Event;
+use crate::error::{Error, LoadError};
+use crate::event::{Event, Key, Signal};
 use crate::loaf::Loaf;
 
-/// A module: a name, dependency rules, crumb allow/ignore lists and handlers.
+/// A module: a name plus everything it declares in [`Slice::register`].
 ///
 /// A slice is usually one type per crate. Its handlers get an owned
-/// `Arc<Self>`; keep mutable state behind the slice's own interior mutability
-/// (`Mutex`, atomics, `OnceLock`).
+/// `Arc<Self>`; keep mutable state behind the slice's own interior
+/// mutability (`Mutex`, atomics, `OnceLock`).
 pub trait Slice: Any + Send + Sync + 'static {
     /// The slice's unique name (sandwich's `name`, used as its id).
     fn name(&self) -> &str;
 
-    /// Ordering and requirement rules. See [`Dependency`].
-    fn dependencies(&self) -> Vec<Dependency> {
-        Vec::new()
-    }
-
-    /// Crumb names to allow. This applies to **all** slices, like sandwich.
-    fn allow(&self) -> Vec<&'static str> {
-        Vec::new()
-    }
-
-    /// Crumb names this slice's own handlers are left out of.
-    fn ignore(&self) -> Vec<&'static str> {
-        Vec::new()
-    }
-
-    /// Declare handlers. Called once during `load()`, in input order.
+    /// Declare handlers, dependencies and crumb rules. Called once during
+    /// `load()`, in input order.
     fn register(self: Arc<Self>, r: &mut Registrar<Self>)
     where
         Self: Sized;
 }
 
-/// Collects one slice's handlers during `load()`.
+/// What every handler gets besides its slice and value: a handle to the
+/// running [`Loaf`] and the shared args of the call.
+pub struct Ctx<A = ()> {
+    pub loaf: Loaf,
+    pub args: Arc<A>,
+}
+
+/// Collects one slice's declarations during `load()`.
 pub struct Registrar<S: Slice> {
     slice: Arc<S>,
     pub(crate) name: Arc<str>,
-    pub(crate) handlers: Vec<(&'static str, Arc<Handler>)>,
-    pub(crate) errors: Vec<Error>,
+    pub(crate) handlers: Vec<(&'static str, Arc<dyn AnyHandler>)>,
+    pub(crate) deps: Vec<Dependency>,
+    pub(crate) allow: Vec<&'static str>,
+    pub(crate) ignore: Vec<&'static str>,
+    pub(crate) errors: Vec<LoadError>,
+}
+
+/// Build a typed handler from a closure that is called inside the returned
+/// future, so a panic while creating the future is caught like any other.
+pub(crate) fn handler<T, A, F, Fut>(label: Arc<str>, f: F) -> Arc<dyn AnyHandler>
+where
+    T: Send + 'static,
+    A: Send + Sync + 'static,
+    F: Fn(Ctx<A>, T) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<T, Error>> + Send + 'static,
+{
+    let f = Arc::new(f);
+    Arc::new(Handler::<T, A> {
+        slice: label,
+        f: Box::new(move |loaf, t, args| {
+            let f = f.clone();
+            Box::pin(async move { f(Ctx { loaf, args }, t).await }) as BoxFuture<_>
+        }),
+    })
 }
 
 impl<S: Slice> Registrar<S> {
-    /// Handle `ev`. The closure gets this slice, a `Loaf` handle, the previous
-    /// handler's value (or the start value) and the shared args, and returns
-    /// the value for the next handler.
-    pub fn on<T, A, F, Fut>(&mut self, ev: Event<T, A>, f: F)
-    where
-        T: Send + 'static,
-        A: Send + Sync + 'static,
-        F: Fn(Arc<S>, Loaf, T, Arc<A>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
-    {
-        let event = ev.name();
+    fn add(&mut self, event: &'static str, h: Arc<dyn AnyHandler>) -> &mut Self {
         if self.handlers.iter().any(|(e, _)| *e == event) {
-            self.errors.push(Error::DuplicateHandler {
+            self.errors.push(LoadError::DuplicateHandler {
                 slice: self.name.to_string(),
                 event,
             });
-            return;
+        } else {
+            self.handlers.push((event, h));
         }
+        self
+    }
+
+    /// Handle a waterfall event. The closure gets this slice, the context and
+    /// the previous handler's value (or the start value), and returns the
+    /// value for the next handler.
+    pub fn on<T, A, F, Fut>(&mut self, ev: Event<T, A>, f: F) -> &mut Self
+    where
+        T: Send + 'static,
+        A: Send + Sync + 'static,
+        F: Fn(Arc<S>, Ctx<A>, T) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<T, Error>> + Send + 'static,
+    {
         let slice = self.slice.clone();
-        let erased = erase(event, move |loaf: Loaf, t: T, a: Arc<A>| {
-            f(slice.clone(), loaf, t, a)
+        let h = handler(self.name.clone(), move |cx: Ctx<A>, t: T| {
+            f(slice.clone(), cx, t)
         });
-        self.handlers.push((
-            event,
-            Arc::new(Handler {
-                slice: self.name.clone(),
-                ty: EventType::of::<T, A>(),
-                f: erased,
-            }),
-        ));
+        self.add(ev.name(), h)
+    }
+
+    /// Handle a signal. The closure gets this slice and the context.
+    pub fn on_signal<A, F, Fut>(&mut self, sig: Signal<A>, f: F) -> &mut Self
+    where
+        A: Send + Sync + 'static,
+        F: Fn(Arc<S>, Ctx<A>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let slice = self.slice.clone();
+        let h = handler(self.name.clone(), move |cx: Ctx<A>, (): ()| {
+            f(slice.clone(), cx)
+        });
+        self.add(sig.name(), h)
+    }
+
+    /// Add a dependency rule. See [`Dependency`].
+    pub fn depends(&mut self, dep: impl Into<Dependency>) -> &mut Self {
+        self.deps.push(dep.into());
+        self
+    }
+
+    /// Allow a crumb. Like sandwich, this applies to **all** slices.
+    pub fn allow(&mut self, key: impl Key) -> &mut Self {
+        self.allow.push(key.name());
+        self
+    }
+
+    /// Leave this slice's own handler out of a crumb.
+    pub fn ignore(&mut self, key: impl Key) -> &mut Self {
+        self.ignore.push(key.name());
+        self
     }
 
     /// The slice being registered.
@@ -87,48 +132,53 @@ impl<S: Slice> Registrar<S> {
     }
 }
 
-/// What the loaf needs from a slice, without knowing its type.
+/// What `load()` needs from a slice, without knowing its type.
 pub(crate) trait DynSlice: Send + Sync + 'static {
     fn name(&self) -> String;
-    fn dependencies(&self) -> Vec<Dependency>;
-    fn allow(&self) -> Vec<&'static str>;
-    fn ignore(&self) -> Vec<&'static str>;
+    fn type_id_of(&self) -> TypeId;
     fn register_dyn(self: Arc<Self>) -> Registered;
     fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync>;
 }
 
 pub(crate) struct Registered {
-    pub handlers: Vec<(&'static str, Arc<Handler>)>,
-    pub errors: Vec<Error>,
+    pub handlers: Vec<(&'static str, Arc<dyn AnyHandler>)>,
+    pub deps: Vec<Dependency>,
+    pub allow: Vec<&'static str>,
+    pub ignore: Vec<&'static str>,
+    pub errors: Vec<LoadError>,
 }
 
 impl<S: Slice> DynSlice for S {
     fn name(&self) -> String {
         Slice::name(self).to_string()
     }
-    fn dependencies(&self) -> Vec<Dependency> {
-        Slice::dependencies(self)
-    }
-    fn allow(&self) -> Vec<&'static str> {
-        Slice::allow(self)
-    }
-    fn ignore(&self) -> Vec<&'static str> {
-        Slice::ignore(self)
+    fn type_id_of(&self) -> TypeId {
+        TypeId::of::<S>()
     }
     fn register_dyn(self: Arc<Self>) -> Registered {
         let mut r = Registrar {
             name: Slice::name(&*self).into(),
             slice: self.clone(),
             handlers: Vec::new(),
+            deps: Vec::new(),
+            allow: Vec::new(),
+            ignore: Vec::new(),
             errors: Vec::new(),
         };
         self.register(&mut r);
         Registered {
             handlers: r.handlers,
+            deps: r.deps,
+            allow: r.allow,
+            ignore: r.ignore,
             errors: r.errors,
         }
     }
     fn as_any(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
         self
     }
+}
+
+pub(crate) fn event_type_of<K: Key>() -> EventType {
+    EventType::of::<K::Value, K::Args>()
 }

@@ -23,7 +23,7 @@ mod common;
 
 use common::v;
 use sandwich::deps::{check_normalised, check_required, normalise, sort_by_dependency_info};
-use sandwich::{Dependency, DependencyInfo, Error};
+use sandwich::{Dependency, DependencyInfo, LoadError};
 
 fn names(list: &[&str]) -> Vec<String> {
     v(list)
@@ -37,11 +37,15 @@ fn one_of(o: &[&str]) -> Vec<Vec<String>> {
     vec![v(o)]
 }
 
-fn sort(mods: &[&str], deps: &[DependencyInfo], event: Option<&str>) -> Result<Vec<String>, Error> {
+fn sort(
+    mods: &[&str],
+    deps: &[DependencyInfo],
+    event: Option<&str>,
+) -> Result<Vec<String>, LoadError> {
     sort_by_dependency_info(&names(mods), deps, event)
 }
 
-fn err(r: Result<impl std::fmt::Debug, Error>) -> String {
+fn err(r: Result<impl std::fmt::Debug, LoadError>) -> String {
     r.unwrap_err().to_string()
 }
 
@@ -247,7 +251,7 @@ dual! {
     async fn circular_dependency_is_a_cycle_error() {
         let deps = [info("a").required_before(["b"]), info("b").required_before(["a"])];
         match sort(&["a", "b"], &deps, None) {
-            Err(Error::Cycle(c)) => {
+            Err(LoadError::Cycle(c)) => {
                 assert_eq!(c.unsorted, v(&["a", "b"]));
                 assert!(c.to_string().starts_with("Graph has a cycle. Topological sorting is not possible."));
             }
@@ -257,7 +261,7 @@ dual! {
 
     async fn self_dependency_is_a_cycle_error() {
         let deps = [info("a").required_before(["a"])];
-        assert!(matches!(sort(&["a"], &deps, None), Err(Error::Cycle(_))));
+        assert!(matches!(sort(&["a"], &deps, None), Err(LoadError::Cycle(_))));
     }
 
     async fn no_one_of_option_present_errors() {
@@ -270,7 +274,7 @@ dual! {
 
     async fn before_after_conflict_is_a_cycle_error() {
         let deps = [info("a").required_before(["b"]).required_after(["b"])];
-        assert!(matches!(sort(&["a", "b"], &deps, None), Err(Error::Cycle(_))));
+        assert!(matches!(sort(&["a", "b"], &deps, None), Err(LoadError::Cycle(_))));
     }
 
     // ----- getDependencyInfos -> normalise -------------------------------------

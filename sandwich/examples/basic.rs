@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use sandwich::{events, Jam, Loaf, Registrar, Slice};
+use sandwich::{events, Jam, Registrar, Slice};
 
 struct Module1;
 
@@ -16,15 +16,15 @@ impl Slice for Module1 {
     }
 
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(events::INITIALIZE, |_s, _loaf, (), _| async {
+        r.on_signal(events::INITIALIZE, |_s, _cx| async {
             println!("Initialize");
             Ok(())
         });
-        r.on(events::READY, |_s, _loaf, (), _| async {
+        r.on_signal(events::READY, |_s, _cx| async {
             println!("Ready");
             Ok(())
         });
-        r.on(events::SHUTDOWN, |_s, _loaf, (), _| async {
+        r.on_signal(events::SHUTDOWN, |_s, _cx| async {
             println!("Shutdown");
             Ok(())
         });
@@ -33,7 +33,7 @@ impl Slice for Module1 {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), sandwich::Error> {
-    let loaf = Loaf::new(Jam::new("projectName").slice(Module1));
+    let (loaf, _report) = Jam::new("projectName").slice(Module1).load().await?;
     loaf.start().await?;
     loaf.shutdown().await
 }

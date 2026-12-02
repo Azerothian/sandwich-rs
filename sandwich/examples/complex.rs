@@ -5,7 +5,7 @@
 //! cargo run -p sandwich --example complex
 //! ```
 
-use sandwich::{Jam, Loaf};
+use sandwich::Jam;
 use sw_module1::Module1;
 use sw_module2::Module2;
 use sw_module3::Module3;
@@ -13,18 +13,18 @@ use sw_module3::Module3;
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), sandwich::Error> {
     // input order matches the README: module3, module1, module2
-    let loaf = Loaf::new(
-        Jam::new("projectName")
-            .slice(Module3::new())
-            .slice(Module1::new())
-            .slice(Module2::new()),
-    );
-    let report = loaf.start().await?;
+    let (loaf, report) = Jam::new("projectName")
+        .slice(Module3::new())
+        .slice(Module1::new())
+        .slice(Module2::new())
+        .load()
+        .await?;
     for failure in &report.failures {
         eprintln!(
             "slice `{}` failed to load: {}",
             failure.slice, failure.error
         );
     }
+    loaf.start().await?;
     loaf.shutdown().await
 }

@@ -1,52 +1,66 @@
-//! The engine: `Jam` (config) and `Loaf` (lifecycle, crumbs, execution).
+//! `Jam` (the pre-load builder) and `Loaf` (the loaded engine).
+//!
+//! The lifecycle is a typestate: crumb configuration lives on [`Jam`], and
+//! [`Jam::load`] consumes it and returns a [`Loaf`]. A `Loaf` is always
+//! loaded, so "configure after load" and "load twice" cannot be written.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::chains::{
-    cloner, erase, AnyArgs, AnyValue, CatchUnwind, ChainOptions, Chains, EventType, Handler,
-    Snapshot, StoredOptions,
+    panic_message, typed, AnyHandler, BoxFuture, CatchUnwind, Chains, EventType, Handler, JoinAll,
+    Snapshot,
 };
-use crate::deps::{check_normalised, normalise, sort_by_dependency_info, Normalised};
-use crate::error::Error;
-use crate::event::{events, Event};
-use crate::slice::{DynSlice, Slice};
+use crate::deps::{check_normalised, normalise, sort_by_dependency_info, Dependency, Normalised};
+use crate::error::{Error, LoadError};
+use crate::event::{events, Event, Key, Signal};
+use crate::slice::{event_type_of, handler, Ctx, DynSlice, Slice};
 
-/// A type-erased `condition` predicate.
-type ErasedPred<'a> = dyn FnMut(&(dyn Any + Send)) -> bool + Send + 'a;
-
-/// Maximum nesting of re-entrant `execute` / `condition` / `all` calls.
+/// Maximum nesting of re-entrant `execute` / `condition` / `all` / `emit`.
 pub const MAX_DEPTH: usize = 64;
 
 tokio::task_local! {
     static DEPTH: usize;
 }
 
-/// The config passed to [`Loaf::new`] (sandwich's `Jam`).
+// ----- Jam ------------------------------------------------------------------
+
+/// The pre-load configuration (sandwich's `Jam`): a name, slices in input
+/// order, and the crumb allow / restrict lists.
 ///
 /// ```
-/// # use sandwich::Jam;
-/// let jam = Jam::new("app").crumbs(["my:event"]);
+/// # use sandwich::{Jam, Signal};
+/// const MY_EVENT: Signal = Signal::new("my:event");
+/// let jam = Jam::new("app").allow(MY_EVENT);
 /// ```
 pub struct Jam {
     name: String,
     slices: Vec<Arc<dyn DynSlice>>,
-    crumb_names: Vec<&'static str>,
+    allow: Vec<&'static str>,
+    restricted: Vec<&'static str>,
+}
+
+fn push_unique(list: &mut Vec<&'static str>, name: &'static str) {
+    if !list.contains(&name) {
+        list.push(name);
+    }
 }
 
 impl Jam {
+    /// A new jam. The built-in lifecycle events are allowed.
     pub fn new(name: impl Into<String>) -> Self {
         Jam {
             name: name.into(),
             slices: Vec::new(),
-            crumb_names: Vec::new(),
+            allow: events::ALL.to_vec(),
+            restricted: Vec::new(),
         }
     }
 
-    /// Add a slice. Input order matters: `Load` runs in it, and it breaks
+    /// Add a slice. Input order matters: `LOAD` runs in it, and it breaks
     /// ties in the dependency sort.
     pub fn slice<S: Slice>(self, slice: S) -> Self {
         self.slice_arc(Arc::new(slice))
@@ -58,19 +72,50 @@ impl Jam {
         self
     }
 
-    /// Extra crumb names to allow (sandwich's `crumbNames`).
-    pub fn crumbs<I: IntoIterator<Item = &'static str>>(mut self, names: I) -> Self {
-        self.crumb_names.extend(names);
+    /// Allow a crumb (sandwich's `crumbNames` / `allowCrumb`).
+    pub fn allow(mut self, key: impl Key) -> Self {
+        push_unique(&mut self.allow, key.name());
+        self
+    }
+
+    /// Remove a crumb from the allow list (built-in events included).
+    pub fn disallow(mut self, key: impl Key) -> Self {
+        self.allow.retain(|n| *n != key.name());
+        self
+    }
+
+    /// Never build this crumb, even when allowed.
+    pub fn restrict(mut self, key: impl Key) -> Self {
+        push_unique(&mut self.restricted, key.name());
+        self
+    }
+
+    /// Undo [`Jam::restrict`].
+    pub fn unrestrict(mut self, key: impl Key) -> Self {
+        self.restricted.retain(|n| *n != key.name());
         self
     }
 
     pub fn name(&self) -> &str {
         &self.name
     }
+
+    /// Build every slice, run each `LOAD` handler in input order, and build
+    /// one dependency-sorted chain per allowed crumb.
+    ///
+    /// A bad slice goes into [`LoadReport::failures`], and slices that
+    /// require it fail in turn. Only a dependency cycle (a configuration
+    /// error) returns `Err`.
+    pub async fn load(self) -> Result<(Loaf, LoadReport), LoadError> {
+        load(self).await
+    }
 }
 
-/// The result of [`Loaf::load`].
+// ----- LoadReport -----------------------------------------------------------
+
+/// The result of [`Jam::load`]. Check `failures`.
 #[derive(Debug, Clone, Default)]
+#[must_use = "a LoadReport lists the slices that failed to load"]
 pub struct LoadReport {
     /// Loaded slices, in input order.
     pub loaded: Vec<String>,
@@ -80,7 +125,7 @@ pub struct LoadReport {
 
 impl LoadReport {
     /// The failure for `slice`, if it failed.
-    pub fn failure(&self, slice: &str) -> Option<&Error> {
+    pub fn failure(&self, slice: &str) -> Option<&LoadError> {
         self.failures
             .iter()
             .find(|f| f.slice == slice)
@@ -92,34 +137,19 @@ impl LoadReport {
 #[derive(Debug, Clone)]
 pub struct SliceFailure {
     pub slice: String,
-    pub error: Error,
+    pub error: LoadError,
 }
+
+// ----- Loaf -----------------------------------------------------------------
 
 struct LoadedSlice {
     name: String,
+    type_id: TypeId,
     any: Arc<dyn Any + Send + Sync>,
-}
-
-struct Toast {
-    name: String,
-    slice: Arc<dyn DynSlice>,
-    handlers: Vec<(&'static str, Arc<Handler>)>,
-    deps: Normalised,
-}
-
-impl Toast {
-    fn handler(&self, event: &str) -> Option<&Arc<Handler>> {
-        self.handlers
-            .iter()
-            .find(|(e, _)| *e == event)
-            .map(|(_, h)| h)
-    }
 }
 
 #[derive(Default)]
 struct State {
-    allow: Vec<&'static str>,
-    restricted: Vec<&'static str>,
     loaded: Vec<LoadedSlice>,
     crumbs: BTreeMap<&'static str, Vec<String>>,
     sorted: Vec<String>,
@@ -129,11 +159,11 @@ struct State {
 
 struct Inner {
     name: String,
-    pending: Mutex<Option<Vec<Arc<dyn DynSlice>>>>,
     state: RwLock<State>,
 }
 
-/// The engine. Cheap to clone (an `Arc` inside), `Send + Sync`.
+/// The loaded engine. Cheap to clone (an `Arc` inside), `Send + Sync`.
+/// Get one from [`Jam::load`].
 #[derive(Clone)]
 pub struct Loaf {
     inner: Arc<Inner>,
@@ -147,47 +177,31 @@ impl std::fmt::Debug for Loaf {
     }
 }
 
-fn push_unique(list: &mut Vec<&'static str>, names: &[&'static str]) {
-    for n in names {
-        if !list.contains(n) {
-            list.push(n);
-        }
-    }
-}
+/// A type-erased `condition` predicate.
+type Pred<'a, T> = dyn FnMut(&T) -> bool + Send + 'a;
 
 impl Loaf {
-    pub fn new(jam: Jam) -> Self {
+    fn empty(name: String) -> Self {
         let mut state = State::default();
-        push_unique(&mut state.allow, &events::ALL);
-        push_unique(&mut state.allow, &jam.crumb_names);
-        for name in events::ALL {
-            state.chains.options.insert(
-                name,
-                StoredOptions {
-                    opts: ChainOptions {
-                        ignore_return: true,
-                    },
-                    cloner: cloner::<()>(),
-                },
-            );
-        }
-        for ty in [
-            (events::LOAD.name(), EventType::of::<(), ()>()),
-            (events::INITIALIZE.name(), EventType::of::<(), ()>()),
-            (events::READY.name(), EventType::of::<(), ()>()),
-            (events::SHUTDOWN.name(), EventType::of::<(), ()>()),
-            (events::UNCAUGHT_ERROR.name(), EventType::of::<(), Error>()),
+        for (name, ty) in [
+            (events::LOAD.name(), event_type_of::<Signal>()),
+            (events::INITIALIZE.name(), event_type_of::<Signal>()),
+            (events::READY.name(), event_type_of::<Signal>()),
+            (events::SHUTDOWN.name(), event_type_of::<Signal>()),
+            (
+                events::UNCAUGHT_ERROR.name(),
+                event_type_of::<Signal<Error>>(),
+            ),
             (
                 events::UNHANDLED_REJECTION.name(),
-                EventType::of::<(), Error>(),
+                event_type_of::<Signal<Error>>(),
             ),
         ] {
-            state.types.insert(ty.0, ty.1);
+            state.types.insert(name, ty);
         }
         Loaf {
             inner: Arc::new(Inner {
-                name: jam.name,
-                pending: Mutex::new(Some(jam.slices)),
+                name,
                 state: RwLock::new(state),
             }),
         }
@@ -206,283 +220,90 @@ impl Loaf {
         self.inner.state.write().unwrap_or_else(|e| e.into_inner())
     }
 
-    // ----- crumb allow-listing ------------------------------------------
-
-    /// Allow crumb names. Call before `load()`.
-    pub fn allow_crumb(&self, names: &[&'static str]) {
-        push_unique(&mut self.write().allow, names);
-    }
-
-    /// Remove crumb names from the allow list (built-in events included).
-    pub fn disallow_crumb(&self, names: &[&'static str]) {
-        self.write().allow.retain(|n| !names.contains(n));
-    }
-
-    /// Never build these crumbs, even when allowed.
-    pub fn restrict_crumb(&self, names: &[&'static str]) {
-        push_unique(&mut self.write().restricted, names);
-    }
-
-    /// Undo [`Loaf::restrict_crumb`].
-    pub fn unrestrict_crumb(&self, names: &[&'static str]) {
-        self.write().restricted.retain(|n| !names.contains(n));
-    }
-
     // ----- lifecycle ---------------------------------------------------------
 
-    /// `load()` + `initialize()` + `ready()`.
-    pub async fn start(&self) -> Result<LoadReport, Error> {
-        let report = self.load().await?;
+    /// `initialize()` then `ready()`.
+    pub async fn start(&self) -> Result<(), Error> {
         self.initialize().await?;
-        self.ready().await?;
-        Ok(report)
+        self.ready().await
     }
 
-    /// Build every slice, run each `Load` handler in input order, and build
-    /// one dependency-sorted chain per allowed crumb.
-    ///
-    /// A bad slice (duplicate name, conflicting event type, missing required
-    /// dependency, failing `Load`) goes into [`LoadReport::failures`], and
-    /// slices that require it fail in turn. Only a dependency cycle (a
-    /// configuration error) makes `load()` return `Err`.
-    pub async fn load(&self) -> Result<LoadReport, Error> {
-        let slices = {
-            let mut pending = self.inner.pending.lock().unwrap_or_else(|e| e.into_inner());
-            pending.take().ok_or(Error::AlreadyLoaded)?
-        };
-        let mut failures: Vec<SliceFailure> = Vec::new();
-        let mut toasts: Vec<Toast> = Vec::new();
-
-        // build the toasts
-        let mut types = self.read().types.clone();
-        for slice in slices {
-            let name = slice.name();
-            let fail = |error| SliceFailure {
-                slice: name.clone(),
-                error,
-            };
-            if toasts.iter().any(|t| t.name == name) {
-                failures.push(fail(Error::DuplicateSlice(name.clone())));
-                continue;
-            }
-            let registered =
-                match std::panic::catch_unwind(AssertUnwindSafe(|| slice.clone().register_dyn())) {
-                    Ok(r) => r,
-                    Err(p) => {
-                        failures.push(fail(Error::HandlerPanicked {
-                            event: "register",
-                            slice: name.clone(),
-                            message: crate::chains::panic_message(p.as_ref()),
-                        }));
-                        continue;
-                    }
-                };
-            if let Some(e) = registered.errors.into_iter().next() {
-                failures.push(fail(e));
-                continue;
-            }
-            let mismatch = registered.handlers.iter().find_map(|(event, h)| {
-                types
-                    .get(event)
-                    .filter(|t| t.id != h.ty.id)
-                    .map(|t| Error::EventTypeMismatch {
-                        event,
-                        expected: t.name,
-                        found: h.ty.name,
-                    })
-            });
-            if let Some(e) = mismatch {
-                failures.push(fail(e));
-                continue;
-            }
-            for (event, h) in &registered.handlers {
-                types.insert(event, h.ty);
-            }
-            let deps = normalise(&name, slice.dependencies());
-            toasts.push(Toast {
-                name,
-                slice,
-                handlers: registered.handlers,
-                deps,
-            });
-        }
-        self.write().types = types;
-        cascade(&mut toasts, &mut failures);
-
-        // `allow` on any slice applies to all slices
-        {
-            let mut state = self.write();
-            for t in &toasts {
-                push_unique(&mut state.allow, &t.slice.allow());
-            }
-        }
-
-        // expose slices to `get()` so Load handlers can see each other
-        self.write().loaded = toasts
-            .iter()
-            .map(|t| LoadedSlice {
-                name: t.name.clone(),
-                any: t.slice.clone().as_any(),
-            })
-            .collect();
-
-        // run Load handlers in input order
-        let mut i = 0;
-        while i < toasts.len() {
-            let handler = toasts[i].handler(events::LOAD.name()).cloned();
-            if let Some(h) = handler {
-                let r = self
-                    .run_handler(events::LOAD.name(), &h, Box::new(()), Arc::new(()))
-                    .await;
-                if let Err(error) = r {
-                    let t = toasts.remove(i);
-                    failures.push(SliceFailure {
-                        slice: t.name,
-                        error,
-                    });
-                    continue;
-                }
-            }
-            i += 1;
-        }
-        cascade(&mut toasts, &mut failures);
-
-        // crumb names, in first-seen order
-        let (allow, restricted) = {
-            let s = self.read();
-            (s.allow.clone(), s.restricted.clone())
-        };
-        let mut crumb_names: Vec<&'static str> = Vec::new();
-        for t in &toasts {
-            for (event, _) in &t.handlers {
-                if allow.contains(event) && !restricted.contains(event) {
-                    push_unique(&mut crumb_names, &[event]);
-                }
-            }
-        }
-
-        let names: Vec<String> = toasts.iter().map(|t| t.name.clone()).collect();
-        let infos: Vec<_> = toasts
-            .iter()
-            .flat_map(|t| t.deps.infos.iter().cloned())
-            .collect();
-        let sorted = sort_by_dependency_info(&names, &infos, None)?;
-        let mut crumbs = BTreeMap::new();
-        let mut chains: Vec<(&'static str, Vec<Arc<Handler>>)> = Vec::new();
-        for crumb in crumb_names {
-            let order = sort_by_dependency_info(&names, &infos, Some(crumb))?;
-            let mut slice_names = Vec::new();
-            let mut handlers = Vec::new();
-            for n in order {
-                let Some(t) = toasts.iter().find(|t| t.name == n) else {
-                    continue;
-                };
-                if t.slice.ignore().contains(&crumb) {
-                    continue;
-                }
-                if let Some(h) = t.handler(crumb) {
-                    handlers.push(h.clone());
-                    slice_names.push(n);
-                }
-            }
-            crumbs.insert(crumb, slice_names);
-            chains.push((crumb, handlers));
-        }
-
-        let mut state = self.write();
-        state.loaded.retain(|l| names.contains(&l.name));
-        state.sorted = sorted;
-        state.crumbs = crumbs;
-        for (crumb, handlers) in chains {
-            state.chains.push(crumb, handlers);
-        }
-        Ok(LoadReport {
-            loaded: names,
-            failures,
-        })
-    }
-
-    /// Run `INITIALIZE`. On error, run `UNCAUGHT_ERROR` with the error and
+    /// Emit `INITIALIZE`. On error, emit `UNCAUGHT_ERROR` with the error and
     /// return it (or the `UNCAUGHT_ERROR` handler's own error).
     pub async fn initialize(&self) -> Result<(), Error> {
-        let r = self.execute(events::INITIALIZE, (), ()).await;
+        let r = self.emit(events::INITIALIZE, ()).await;
         self.route_uncaught(r).await
     }
 
-    /// Run `READY`. Errors are handled like [`Loaf::initialize`].
+    /// Emit `READY`. Errors are handled like [`Loaf::initialize`].
     pub async fn ready(&self) -> Result<(), Error> {
-        let r = self.execute(events::READY, (), ()).await;
+        let r = self.emit(events::READY, ()).await;
         self.route_uncaught(r).await
     }
 
-    /// Run `SHUTDOWN`.
+    /// Emit `SHUTDOWN`, in **reverse** dependency order: a slice shuts down
+    /// before the slices it depends on.
     pub async fn shutdown(&self) -> Result<(), Error> {
-        self.execute(events::SHUTDOWN, (), ()).await
+        self.emit(events::SHUTDOWN, ()).await
     }
 
     async fn route_uncaught(&self, r: Result<(), Error>) -> Result<(), Error> {
         match r {
             Ok(()) => Ok(()),
             Err(e) => {
-                self.execute(events::UNCAUGHT_ERROR, (), e.clone()).await?;
+                self.emit(events::UNCAUGHT_ERROR, e.clone()).await?;
                 Err(e)
             }
         }
     }
 
-    // ----- chains -----------------------------------------------------------
+    // ----- chains ------------------------------------------------------------
 
-    fn check_type(&self, event: &'static str, ty: EventType) -> Result<(), Error> {
-        match self.read().types.get(event) {
-            Some(t) if t.id != ty.id => Err(Error::EventTypeMismatch {
-                event,
-                expected: t.name,
-                found: ty.name,
-            }),
-            _ => Ok(()),
+    fn mismatch(event: &'static str, expected: &'static str, found: &'static str) -> Error {
+        Error::EventTypeMismatch {
+            event,
+            expected,
+            found,
         }
     }
 
-    fn bind_type(&self, event: &'static str, ty: EventType) -> Result<(), Error> {
-        let mut s = self.write();
-        match s.types.get(event) {
-            Some(t) if t.id != ty.id => Err(Error::EventTypeMismatch {
-                event,
-                expected: t.name,
-                found: ty.name,
-            }),
-            _ => {
-                s.types.insert(event, ty);
-                Ok(())
-            }
-        }
-    }
-
-    fn snapshot(
-        &self,
-        event: &'static str,
-        ty: EventType,
-    ) -> Result<(Option<Snapshot>, Option<StoredOptions>), Error> {
-        self.check_type(event, ty)?;
-        let s = self.read();
-        Ok((
-            s.chains.funcs.get(event).cloned(),
-            s.chains.options.get(event).cloned(),
-        ))
-    }
-
-    fn make_handler<T, A, F, Fut>(ev: Event<T, A>, label: &str, f: F) -> Arc<Handler>
+    fn snapshot<T, A>(&self, event: &'static str) -> Result<Option<Snapshot<T, A>>, Error>
     where
         T: Send + 'static,
         A: Send + Sync + 'static,
-        F: Fn(Loaf, T, Arc<A>) -> Fut + Send + Sync + 'static,
-        Fut: Future<Output = Result<T, Error>> + Send + 'static,
     {
-        Arc::new(Handler {
-            slice: label.into(),
-            ty: EventType::of::<T, A>(),
-            f: erase(ev.name(), f),
-        })
+        let ty = EventType::of::<T, A>();
+        let s = self.read();
+        if let Some(t) = s.types.get(event) {
+            if t.id != ty.id {
+                return Err(Self::mismatch(event, t.name, ty.name));
+            }
+        }
+        s.chains
+            .snapshot::<T, A>(event)
+            .map_err(|()| Self::mismatch(event, "another type", ty.name))
+    }
+
+    fn bind_and_add(
+        &self,
+        event: &'static str,
+        ty: EventType,
+        h: Arc<dyn AnyHandler>,
+        front: bool,
+    ) -> Result<(), Error> {
+        let mut s = self.write();
+        match s.types.get(event) {
+            Some(t) if t.id != ty.id => return Err(Self::mismatch(event, t.name, ty.name)),
+            _ => {
+                s.types.insert(event, ty);
+            }
+        }
+        if front {
+            s.chains.unshift(event, &h);
+        } else {
+            s.chains.push(event, &[h]);
+        }
+        Ok(())
     }
 
     /// Append a free-standing handler to `ev`'s chain (sandwich's `push`).
@@ -491,87 +312,91 @@ impl Loaf {
     where
         T: Send + 'static,
         A: Send + Sync + 'static,
-        F: Fn(Loaf, T, Arc<A>) -> Fut + Send + Sync + 'static,
+        F: Fn(Ctx<A>, T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
     {
-        self.bind_type(ev.name(), EventType::of::<T, A>())?;
-        let h = Self::make_handler(ev, label, f);
-        self.write().chains.push(ev.name(), vec![h]);
-        Ok(())
+        let h = handler(label.into(), f);
+        self.bind_and_add(ev.name(), event_type_of::<Event<T, A>>(), h, false)
     }
 
-    /// Prepend a free-standing handler (sandwich's `unshift`). A no-op while
-    /// `ev` is locked.
+    /// Prepend a free-standing handler (sandwich's `unshift`).
     pub fn unshift<T, A, F, Fut>(&self, ev: Event<T, A>, label: &str, f: F) -> Result<(), Error>
     where
         T: Send + 'static,
         A: Send + Sync + 'static,
-        F: Fn(Loaf, T, Arc<A>) -> Fut + Send + Sync + 'static,
+        F: Fn(Ctx<A>, T) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<T, Error>> + Send + 'static,
     {
-        self.bind_type(ev.name(), EventType::of::<T, A>())?;
-        let h = Self::make_handler(ev, label, f);
-        self.write().chains.unshift(ev.name(), h);
-        Ok(())
+        let h = handler(label.into(), f);
+        self.bind_and_add(ev.name(), event_type_of::<Event<T, A>>(), h, true)
     }
 
-    /// Remove every handler of `ev`. A no-op while `ev` is locked.
-    pub fn clear<T, A>(&self, ev: Event<T, A>) {
-        self.write().chains.clear(ev.name());
-    }
-
-    /// Freeze `ev`'s chain: `push` / `unshift` / `clear` become no-ops.
-    pub fn lock<T, A>(&self, ev: Event<T, A>) {
-        self.write().chains.locks.insert(ev.name());
-    }
-
-    pub fn unlock<T, A>(&self, ev: Event<T, A>) {
-        self.write().chains.locks.remove(ev.name());
-    }
-
-    pub fn is_locked<T, A>(&self, ev: Event<T, A>) -> bool {
-        self.read().chains.locks.contains(ev.name())
-    }
-
-    /// Set per-event options. `ignore_return` needs `T: Clone`, because each
-    /// handler gets its own copy of the start value.
-    pub fn set_options<T, A>(&self, ev: Event<T, A>, opts: ChainOptions)
+    /// [`Loaf::push`] for a signal.
+    pub fn push_signal<A, F, Fut>(&self, sig: Signal<A>, label: &str, f: F) -> Result<(), Error>
     where
-        T: Clone + Send + 'static,
-        A: 'static,
+        A: Send + Sync + 'static,
+        F: Fn(Ctx<A>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), Error>> + Send + 'static,
     {
-        self.write().chains.options.insert(
-            ev.name(),
-            StoredOptions {
-                opts,
-                cloner: cloner::<T>(),
-            },
-        );
+        let h = handler(label.into(), move |cx: Ctx<A>, (): ()| f(cx));
+        self.bind_and_add(sig.name(), event_type_of::<Signal<A>>(), h, false)
     }
 
-    /// The number of handlers in `ev`'s chain.
-    pub fn handler_count<T, A>(&self, ev: Event<T, A>) -> usize {
+    /// [`Loaf::unshift`] for a signal.
+    pub fn unshift_signal<A, F, Fut>(&self, sig: Signal<A>, label: &str, f: F) -> Result<(), Error>
+    where
+        A: Send + Sync + 'static,
+        F: Fn(Ctx<A>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), Error>> + Send + 'static,
+    {
+        let h = handler(label.into(), move |cx: Ctx<A>, (): ()| f(cx));
+        self.bind_and_add(sig.name(), event_type_of::<Signal<A>>(), h, true)
+    }
+
+    /// Remove every handler of `key`. A no-op while it is locked.
+    pub fn clear(&self, key: impl Key) {
+        self.write().chains.clear(key.name());
+    }
+
+    /// Freeze `key`'s chain: `push` / `unshift` / `clear` become no-ops.
+    pub fn lock(&self, key: impl Key) {
+        self.write().chains.locks.insert(key.name());
+    }
+
+    pub fn unlock(&self, key: impl Key) {
+        self.write().chains.locks.remove(key.name());
+    }
+
+    pub fn is_locked(&self, key: impl Key) -> bool {
+        self.read().chains.locks.contains(key.name())
+    }
+
+    /// The number of handlers in `key`'s chain.
+    pub fn handler_count(&self, key: impl Key) -> usize {
         self.read()
             .chains
             .funcs
-            .get(ev.name())
-            .map_or(0, |s| s.len())
+            .get(key.name())
+            .map_or(0, |c| c.len())
     }
 
-    // ----- execution --------------------------------------------------------
+    // ----- execution ---------------------------------------------------------
 
     /// Run one handler with the depth limit, panic catching and error
-    /// attribution. Returns a boxed future so the recursion through
-    /// `UNHANDLED_REJECTION` has a nameable `Send` type.
-    fn run_handler(
+    /// attribution. Boxed so the recursion through `UNHANDLED_REJECTION` has
+    /// a nameable `Send` type.
+    fn run_handler<T, A>(
         &self,
         event: &'static str,
-        h: &Arc<Handler>,
-        input: AnyValue,
-        args: AnyArgs,
-    ) -> crate::BoxFuture<Result<AnyValue, Error>> {
+        h: Arc<Handler<T, A>>,
+        input: T,
+        args: Arc<A>,
+    ) -> BoxFuture<Result<T, Error>>
+    where
+        T: Send + 'static,
+        A: Send + Sync + 'static,
+    {
         let loaf = self.clone();
-        let h = h.clone();
         Box::pin(async move {
             let depth = DEPTH.try_with(|d| *d).unwrap_or(0);
             if depth >= MAX_DEPTH {
@@ -595,99 +420,76 @@ impl Loaf {
 
     /// Route a caught panic to `UNHANDLED_REJECTION` (unless it came from
     /// there). A failing rejection handler must not hide the panic.
-    fn route_panic(&self, event: &'static str, err: &Error) -> crate::BoxFuture<()> {
+    fn route_panic(&self, event: &'static str, err: &Error) -> BoxFuture<()> {
         let loaf = self.clone();
         let err = err.clone();
         Box::pin(async move {
             if event != events::UNHANDLED_REJECTION.name() {
-                let _ = loaf.execute(events::UNHANDLED_REJECTION, (), err).await;
+                let _ = loaf.emit(events::UNHANDLED_REJECTION, err).await;
             }
         })
     }
 
-    async fn run_chain(
+    async fn run_chain<T, A>(
         &self,
         event: &'static str,
-        handlers: Snapshot,
-        opts: Option<StoredOptions>,
-        start: AnyValue,
-        args: AnyArgs,
-        mut pred: Option<&mut ErasedPred<'_>>,
-    ) -> Result<AnyValue, Error> {
-        let ignore = opts.as_ref().is_some_and(|o| o.opts.ignore_return);
-        let mut start = Some(start);
-        let mut value: Option<AnyValue> = None;
+        handlers: Snapshot<T, A>,
+        start: T,
+        args: Arc<A>,
+        mut pred: Option<&mut Pred<'_, T>>,
+    ) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        A: Send + Sync + 'static,
+    {
+        let mut value = start;
         for h in handlers.iter() {
-            let input = match (&opts, ignore) {
-                (Some(o), true) => {
-                    let s = start
-                        .as_deref()
-                        .ok_or_else(|| Error::msg("start value moved"))?;
-                    (o.cloner)(s).ok_or(Error::EventTypeMismatch {
-                        event,
-                        expected: h.ty.name,
-                        found: "the type given to set_options",
-                    })?
-                }
-                _ => value
-                    .take()
-                    .or_else(|| start.take())
-                    .ok_or_else(|| Error::msg("chain value moved"))?,
-            };
-            let out = self.run_handler(event, h, input, args.clone()).await?;
+            value = self
+                .run_handler(event, h.clone(), value, args.clone())
+                .await?;
             if let Some(p) = pred.as_deref_mut() {
-                let hit = p(&*out);
-                value = Some(out);
-                if hit {
+                if p(&value) {
                     break;
                 }
-            } else if !ignore {
-                value = Some(out);
             }
         }
-        value
-            .or(start)
-            .ok_or_else(|| Error::msg("chain produced no value"))
+        Ok(value)
     }
 
-    fn unbox<T: 'static>(event: &'static str, v: AnyValue) -> Result<T, Error> {
-        v.downcast::<T>()
-            .map(|b| *b)
-            .map_err(|_| Error::EventTypeMismatch {
-                event,
-                expected: "the chain's value type",
-                found: std::any::type_name::<T>(),
-            })
+    async fn run_all<T, A>(&self, event: &'static str, start: T, args: A) -> Result<Vec<T>, Error>
+    where
+        T: Clone + Send + 'static,
+        A: Send + Sync + 'static,
+    {
+        let Some(handlers) = self.snapshot::<T, A>(event)? else {
+            return Ok(Vec::new());
+        };
+        let args = Arc::new(args);
+        let futs = handlers
+            .iter()
+            .map(|h| self.run_handler(event, h.clone(), start.clone(), args.clone()))
+            .collect();
+        JoinAll::new(futs).await.into_iter().collect()
     }
 
     /// Run `ev`'s handlers in order, each getting the previous result (a
-    /// waterfall). Returns `start` when there are no handlers. With
-    /// `ignore_return`, every handler gets `start` and the result is `start`.
+    /// waterfall). Returns `start` when there are no handlers.
     pub async fn execute<T, A>(&self, ev: Event<T, A>, start: T, args: A) -> Result<T, Error>
     where
         T: Send + 'static,
         A: Send + Sync + 'static,
     {
-        let (funcs, opts) = self.snapshot(ev.name(), EventType::of::<T, A>())?;
-        let Some(funcs) = funcs else {
-            return Ok(start);
-        };
-        let out = self
-            .run_chain(
-                ev.name(),
-                funcs,
-                opts,
-                Box::new(start),
-                Arc::new(args),
-                None,
-            )
-            .await?;
-        Self::unbox(ev.name(), out)
+        match self.snapshot::<T, A>(ev.name())? {
+            None => Ok(start),
+            Some(hs) => {
+                self.run_chain(ev.name(), hs, start, Arc::new(args), None)
+                    .await
+            }
+        }
     }
 
     /// Like `execute`, but stops after the first result for which `pred` is
-    /// true. Every handler's result is carried, even with `ignore_return`
-    /// (each handler still gets `start` then).
+    /// true. Returns the last result if none matches.
     pub async fn condition<T, A, P>(
         &self,
         ev: Event<T, A>,
@@ -700,86 +502,66 @@ impl Loaf {
         A: Send + Sync + 'static,
         P: FnMut(&T) -> bool + Send,
     {
-        let (funcs, opts) = self.snapshot(ev.name(), EventType::of::<T, A>())?;
-        let Some(funcs) = funcs else {
-            return Ok(start);
-        };
-        let mut erased = |v: &(dyn Any + Send)| v.downcast_ref::<T>().is_some_and(&mut pred);
-        let out = self
-            .run_chain(
-                ev.name(),
-                funcs,
-                opts,
-                Box::new(start),
-                Arc::new(args),
-                Some(&mut erased),
-            )
-            .await?;
-        Self::unbox(ev.name(), out)
+        match self.snapshot::<T, A>(ev.name())? {
+            None => Ok(start),
+            Some(hs) => {
+                self.run_chain(ev.name(), hs, start, Arc::new(args), Some(&mut pred))
+                    .await
+            }
+        }
     }
 
     /// Run every handler concurrently (`Promise.all`), each with a clone of
-    /// `start`. Results come back in chain order. If any handler fails, the
-    /// first error in chain order is returned after all have finished.
+    /// `start`, on the current task. Results come back in chain order. If any
+    /// handler fails, the first error in chain order is returned after all
+    /// have finished.
     pub async fn all<T, A>(&self, ev: Event<T, A>, start: T, args: A) -> Result<Vec<T>, Error>
     where
         T: Clone + Send + 'static,
         A: Send + Sync + 'static,
     {
-        tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
-        let event = ev.name();
-        let (funcs, _) = self.snapshot(event, EventType::of::<T, A>())?;
-        let Some(funcs) = funcs else {
-            return Ok(Vec::new());
-        };
-        let depth = DEPTH.try_with(|d| *d).unwrap_or(0);
-        if depth >= MAX_DEPTH {
-            return Err(Error::RecursionLimit { event, depth });
+        self.run_all(ev.name(), start, args).await
+    }
+
+    /// Run `sig`'s handlers in order, each with the same args. The first
+    /// error stops the chain.
+    pub async fn emit<A>(&self, sig: Signal<A>, args: A) -> Result<(), Error>
+    where
+        A: Send + Sync + 'static,
+    {
+        match self.snapshot::<(), A>(sig.name())? {
+            None => Ok(()),
+            Some(hs) => {
+                self.run_chain(sig.name(), hs, (), Arc::new(args), None)
+                    .await
+            }
         }
-        let args: AnyArgs = Arc::new(args);
-        let mut set = tokio::task::JoinSet::new();
-        for (i, h) in funcs.iter().enumerate() {
-            let fut = (h.f)(self.clone(), Box::new(start.clone()), args.clone());
-            set.spawn(async move { (i, DEPTH.scope(depth + 1, CatchUnwind(fut)).await) });
-        }
-        let mut results: Vec<Option<Result<T, Error>>> = (0..funcs.len()).map(|_| None).collect();
-        while let Some(joined) = set.join_next().await {
-            let (i, r) = match joined {
-                Ok(v) => v,
-                Err(e) => {
-                    // only cancellation is possible: panics are caught in-task
-                    if let Some(slot) = results.iter_mut().find(|r| r.is_none()) {
-                        *slot = Some(Err(Error::msg(format!("handler task failed: {e}"))));
-                    }
-                    continue;
-                }
-            };
-            let slice = &funcs[i].slice;
-            let r = match r {
-                Ok(Ok(v)) => Self::unbox::<T>(event, v),
-                Ok(Err(e)) => Err(e.attribute(event, slice)),
-                Err(message) => {
-                    let err = Error::HandlerPanicked {
-                        event,
-                        slice: slice.to_string(),
-                        message,
-                    };
-                    self.route_panic(event, &err).await;
-                    Err(err)
-                }
-            };
-            results[i] = Some(r);
-        }
-        results
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err(Error::msg("handler did not complete"))))
-            .collect()
+    }
+
+    /// Run `sig`'s handlers concurrently on the current task. If any fails,
+    /// the first error in chain order is returned after all have finished.
+    pub async fn emit_all<A>(&self, sig: Signal<A>, args: A) -> Result<(), Error>
+    where
+        A: Send + Sync + 'static,
+    {
+        self.run_all::<(), A>(sig.name(), (), args).await.map(drop)
     }
 
     // ----- introspection ----------------------------------------------------
 
-    /// sandwich's `loaf.get(name)`: typed access to a loaded slice.
-    pub fn get<S: Slice>(&self, name: &str) -> Option<Arc<S>> {
+    /// sandwich's `loaf.get`: the first loaded slice of type `S`.
+    pub fn get<S: Slice>(&self) -> Option<Arc<S>> {
+        let any = self
+            .read()
+            .loaded
+            .iter()
+            .find(|l| l.type_id == TypeId::of::<S>())
+            .map(|l| l.any.clone())?;
+        any.downcast::<S>().ok()
+    }
+
+    /// The loaded slice called `name`, if it has type `S`.
+    pub fn get_named<S: Slice>(&self, name: &str) -> Option<Arc<S>> {
         let any = self
             .read()
             .loaded
@@ -795,8 +577,8 @@ impl Loaf {
     }
 
     /// The ordered slice names of one crumb, if it was built.
-    pub fn crumb<T, A>(&self, ev: Event<T, A>) -> Option<Vec<String>> {
-        self.read().crumbs.get(ev.name()).cloned()
+    pub fn crumb(&self, key: impl Key) -> Option<Vec<String>> {
+        self.read().crumbs.get(key.name()).cloned()
     }
 
     /// The ordered slice names of the crumb called `name`, if it was built.
@@ -808,6 +590,215 @@ impl Loaf {
     pub fn sorted_slice_names(&self) -> Vec<String> {
         self.read().sorted.clone()
     }
+}
+
+// ----- load -----------------------------------------------------------------
+
+struct Toast {
+    name: String,
+    type_id: TypeId,
+    slice: Arc<dyn DynSlice>,
+    handlers: Vec<(&'static str, Arc<dyn AnyHandler>)>,
+    raw_deps: Vec<Dependency>,
+    deps: Normalised,
+    allow: Vec<&'static str>,
+    ignore: Vec<&'static str>,
+}
+
+impl Toast {
+    fn handler(&self, event: &str) -> Option<&Arc<dyn AnyHandler>> {
+        self.handlers
+            .iter()
+            .find(|(e, _)| *e == event)
+            .map(|(_, h)| h)
+    }
+}
+
+async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
+    let Jam {
+        name,
+        slices,
+        mut allow,
+        restricted,
+    } = jam;
+    let loaf = Loaf::empty(name);
+    let mut failures: Vec<SliceFailure> = Vec::new();
+    let mut toasts: Vec<Toast> = Vec::new();
+
+    // build the toasts
+    let mut types = loaf.read().types.clone();
+    for slice in slices {
+        let name = slice.name();
+        let fail = |error| SliceFailure {
+            slice: name.clone(),
+            error,
+        };
+        if toasts.iter().any(|t| t.name == name) {
+            failures.push(fail(LoadError::DuplicateSlice(name.clone())));
+            continue;
+        }
+        let registered =
+            match std::panic::catch_unwind(AssertUnwindSafe(|| slice.clone().register_dyn())) {
+                Ok(r) => r,
+                Err(p) => {
+                    failures.push(fail(LoadError::RegisterPanicked {
+                        slice: name.clone(),
+                        message: panic_message(p.as_ref()),
+                    }));
+                    continue;
+                }
+            };
+        if let Some(e) = registered.errors.into_iter().next() {
+            failures.push(fail(e));
+            continue;
+        }
+        let mismatch = registered.handlers.iter().find_map(|(event, h)| {
+            types
+                .get(event)
+                .filter(|t| t.id != h.ty().id)
+                .map(|t| LoadError::EventTypeMismatch {
+                    event,
+                    expected: t.name,
+                    found: h.ty().name,
+                })
+        });
+        if let Some(e) = mismatch {
+            failures.push(fail(e));
+            continue;
+        }
+        for (event, h) in &registered.handlers {
+            types.insert(event, h.ty());
+        }
+        toasts.push(Toast {
+            name,
+            type_id: slice.type_id_of(),
+            slice,
+            handlers: registered.handlers,
+            raw_deps: registered.deps,
+            deps: Normalised::default(),
+            allow: registered.allow,
+            ignore: registered.ignore,
+        });
+    }
+    loaf.write().types = types;
+
+    // resolve typed dependencies, then normalise
+    let by_type: Vec<(TypeId, String)> =
+        toasts.iter().map(|t| (t.type_id, t.name.clone())).collect();
+    for t in &mut toasts {
+        let deps = std::mem::take(&mut t.raw_deps)
+            .into_iter()
+            .map(|d| match d {
+                Dependency::Slice { type_id, type_name } => Dependency::Name(
+                    by_type
+                        .iter()
+                        .find(|(id, _)| *id == type_id)
+                        .map_or_else(|| type_name.to_string(), |(_, n)| n.clone()),
+                ),
+                other => other,
+            })
+            .collect();
+        t.deps = normalise(&t.name, deps);
+    }
+    cascade(&mut toasts, &mut failures);
+
+    // `allow` on any slice applies to all slices
+    for t in &toasts {
+        for n in &t.allow {
+            push_unique(&mut allow, n);
+        }
+    }
+
+    // expose slices to `get()` so LOAD handlers can see each other
+    loaf.write().loaded = toasts
+        .iter()
+        .map(|t| LoadedSlice {
+            name: t.name.clone(),
+            type_id: t.type_id,
+            any: t.slice.clone().as_any(),
+        })
+        .collect();
+
+    // run LOAD handlers in input order
+    let mut i = 0;
+    while i < toasts.len() {
+        let h = toasts[i]
+            .handler(events::LOAD.name())
+            .and_then(typed::<(), ()>);
+        if let Some(h) = h {
+            let r = loaf
+                .run_handler(events::LOAD.name(), h, (), Arc::new(()))
+                .await;
+            if let Err(e) = r {
+                let t = toasts.remove(i);
+                failures.push(SliceFailure {
+                    slice: t.name,
+                    error: LoadError::LoadHandler(e),
+                });
+                continue;
+            }
+        }
+        i += 1;
+    }
+    cascade(&mut toasts, &mut failures);
+
+    // crumb names, in first-seen order
+    let mut crumb_names: Vec<&'static str> = Vec::new();
+    for t in &toasts {
+        for (event, _) in &t.handlers {
+            if allow.contains(event) && !restricted.contains(event) {
+                push_unique(&mut crumb_names, event);
+            }
+        }
+    }
+
+    let names: Vec<String> = toasts.iter().map(|t| t.name.clone()).collect();
+    let infos: Vec<_> = toasts
+        .iter()
+        .flat_map(|t| t.deps.infos.iter().cloned())
+        .collect();
+    let sorted = sort_by_dependency_info(&names, &infos, None)?;
+    let mut crumbs = BTreeMap::new();
+    let mut chains: Vec<(&'static str, Vec<Arc<dyn AnyHandler>>)> = Vec::new();
+    for crumb in crumb_names {
+        let mut order = sort_by_dependency_info(&names, &infos, Some(crumb))?;
+        if crumb == events::SHUTDOWN.name() {
+            order.reverse();
+        }
+        let mut slice_names = Vec::new();
+        let mut handlers = Vec::new();
+        for n in order {
+            let Some(t) = toasts.iter().find(|t| t.name == n) else {
+                continue;
+            };
+            if t.ignore.contains(&crumb) {
+                continue;
+            }
+            if let Some(h) = t.handler(crumb) {
+                handlers.push(h.clone());
+                slice_names.push(n);
+            }
+        }
+        crumbs.insert(crumb, slice_names);
+        chains.push((crumb, handlers));
+    }
+
+    {
+        let mut state = loaf.write();
+        state.loaded.retain(|l| names.contains(&l.name));
+        state.sorted = sorted;
+        state.crumbs = crumbs;
+        for (crumb, handlers) in chains {
+            state.chains.push(crumb, &handlers);
+        }
+    }
+    Ok((
+        loaf,
+        LoadReport {
+            loaded: names,
+            failures,
+        },
+    ))
 }
 
 /// Drop slices whose requirements are missing until nothing more fails.

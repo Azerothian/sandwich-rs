@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 
-use sandwich::{Jam, Loaf};
+use sandwich::Jam;
 use sw_module1::{Module1, Output};
 use sw_module2::Module2;
 use sw_module3::Module3;
@@ -34,14 +34,15 @@ dual! {
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
         let l = lines.clone();
         let out: Output = Arc::new(move |line| l.lock().unwrap().push(line));
-        let loaf = Loaf::new(
-            Jam::new("projectName")
-                .slice(Module3::with_output(out.clone()))
-                .slice(Module1::with_output(out.clone()))
-                .slice(Module2::with_output(out)),
-        );
-        let report = loaf.start().await.unwrap();
+        let (loaf, report) = Jam::new("projectName")
+            .slice(Module3::with_output(out.clone()))
+            .slice(Module1::with_output(out.clone()))
+            .slice(Module2::with_output(out))
+            .load()
+            .await
+            .unwrap();
         assert!(report.failures.is_empty(), "{:?}", report.failures);
+        loaf.start().await.unwrap();
         loaf.shutdown().await.unwrap();
         assert_eq!(*lines.lock().unwrap(), EXPECTED);
         assert_eq!(

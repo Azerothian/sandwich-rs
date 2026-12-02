@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use sandwich::{Dependency, Error, Event, Registrar, Slice};
+use sandwich::{Dependency, Event, Registrar, ResultExt, Slice};
 use sea_orm::{ActiveModelTrait, SchemaBuilder, Set};
 use sw_sea_orm::{SeaOrmSlice, DB_READY, DB_SCHEMA};
 
@@ -21,20 +21,14 @@ impl Slice for NotesSlice {
         "notes"
     }
 
-    fn dependencies(&self) -> Vec<Dependency> {
-        vec![Dependency::name(sw_sea_orm::NAME)]
-    }
-
-    fn allow(&self) -> Vec<&'static str> {
-        vec![NOTE_CREATED.name()]
-    }
-
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(DB_SCHEMA, |_s, _loaf, b: SchemaBuilder, _| async move {
+        r.depends(Dependency::slice::<SeaOrmSlice>())
+            .allow(NOTE_CREATED);
+        r.on(DB_SCHEMA, |_s, _cx, b: SchemaBuilder| async move {
             Ok(b.register(note::Entity))
         });
-        r.on(DB_READY, |_s, loaf, (), _| async move {
-            let db = SeaOrmSlice::from_loaf(&loaf)?;
+        r.on_signal(DB_READY, |_s, cx| async move {
+            let db = SeaOrmSlice::from_loaf(&cx.loaf)?;
             let n = note::ActiveModel {
                 title: Set("hello".into()),
                 body: Set("from a slice".into()),
@@ -42,8 +36,8 @@ impl Slice for NotesSlice {
             }
             .insert(&db)
             .await
-            .map_err(Error::handler)?;
-            loaf.execute(NOTE_CREATED, n, ()).await?;
+            .handler_err()?;
+            cx.loaf.execute(NOTE_CREATED, n, ()).await?;
             Ok(())
         });
     }

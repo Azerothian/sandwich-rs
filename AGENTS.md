@@ -1,8 +1,9 @@
 # AGENTS.md
 
-A Rust workspace that ports the sandwich execution model. The design is in
-[`docs/sandwich-rs.md`](docs/sandwich-rs.md), and the overview and deviations
-are in [`README.md`](README.md).
+A Rust workspace that ports the sandwich execution model. Behaviour is
+specified in [`docs/specifications.md`](docs/specifications.md). Keep it in
+step with the code. The original plan is [`docs/sandwich-rs.md`](docs/sandwich-rs.md),
+and the overview is in [`README.md`](README.md).
 
 ## Commands
 
@@ -27,8 +28,11 @@ cargo run -p sw-notes --example notes
   `sandwich` never depends on SeaORM.
 - Never hold a lock across `.await`. `clippy::await_holding_lock` is denied
   for the whole workspace. Snapshot chains, then release the lock.
-- Never panic on one bad slice. A bad slice goes into `LoadReport::failures`.
-  Only a dependency cycle makes `load()` return `Err`.
+- Never panic on one bad slice. A bad slice goes into `LoadReport::failures`
+  as a `LoadError`. Only a dependency cycle makes `Jam::load()` return `Err`.
+- Keep the typestate: crumb configuration belongs on `Jam`, and a `Loaf` is
+  always loaded. Slices declare everything (handlers, dependencies, `allow`,
+  `ignore`) in `register`.
 - Engine tests use the `dual!` macro (`sandwich/tests/common`), so each one
   runs under both `current_thread` and `multi_thread`.
 - Keep `sw-sea-orm` and `sw-notes` out of `default-members`.

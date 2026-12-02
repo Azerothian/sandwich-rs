@@ -11,20 +11,20 @@
 //!
 //! ```
 //! use std::sync::Arc;
-//! use sandwich::{events, Jam, Loaf, Registrar, Slice};
+//! use sandwich::{events, Jam, Registrar, Slice};
 //!
 //! struct Hello;
 //! impl Slice for Hello {
 //!     fn name(&self) -> &str { "hello" }
 //!     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-//!         r.on(events::INITIALIZE, |_s, _loaf, (), _| async { Ok(()) });
+//!         r.on_signal(events::INITIALIZE, |_me, _cx| async { Ok(()) });
 //!     }
 //! }
 //!
 //! # tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-//! let loaf = Loaf::new(Jam::new("app").slice(Hello));
-//! let report = loaf.start().await?;
+//! let (loaf, report) = Jam::new("app").slice(Hello).load().await?;
 //! assert_eq!(report.loaded, ["hello"]);
+//! loaf.start().await?;
 //! loaf.shutdown().await?;
 //! # Ok::<(), sandwich::Error>(())
 //! # }).unwrap();
@@ -38,9 +38,9 @@ pub mod graph;
 mod loaf;
 mod slice;
 
-pub use chains::{BoxFuture, ChainOptions};
+pub use chains::BoxFuture;
 pub use deps::{Dependency, DependencyInfo, Rules};
-pub use error::{CycleError, Error, Source};
-pub use event::{events, Event};
+pub use error::{CycleError, Error, LoadError, ResultExt, Source};
+pub use event::{events, Event, Key, Signal};
 pub use loaf::{Jam, LoadReport, Loaf, SliceFailure, MAX_DEPTH};
-pub use slice::{Registrar, Slice};
+pub use slice::{Ctx, Registrar, Slice};

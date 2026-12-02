@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use sandwich::{events, Error, Event, Jam, Loaf, Registrar, Slice};
+use sandwich::{events, Ctx, Dependency, Error, Event, Jam, LoadError, Registrar, Slice};
 use sea_orm::{
     ActiveModelTrait, ConnectOptions, ConnectionTrait, DbErr, EntityTrait, SchemaBuilder, Set,
     TransactionTrait,
@@ -35,7 +35,7 @@ impl Slice for TagsSlice {
         "tags"
     }
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(DB_SCHEMA, |_s, _l, b: SchemaBuilder, _| async move {
+        r.on(DB_SCHEMA, |_s, _cx, b: SchemaBuilder| async move {
             Ok(b.register(tag::Entity))
         });
     }
@@ -52,17 +52,14 @@ impl Slice for Watcher {
         "watcher"
     }
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(NOTE_CREATED, |s, _l, n: note::Model, _| async move {
+        r.on(NOTE_CREATED, |s, _cx, n: note::Model| async move {
             s.created.lock().unwrap().push(n.title.clone());
             Ok(n)
         });
-        r.on(
-            events::UNCAUGHT_ERROR,
-            |s, _l, (), e: Arc<Error>| async move {
-                s.errors.lock().unwrap().push(e.to_string());
-                Ok(())
-            },
-        );
+        r.on_signal(events::UNCAUGHT_ERROR, |s, cx: Ctx<Error>| async move {
+            s.errors.lock().unwrap().push(cx.args.to_string());
+            Ok(())
+        });
     }
 }
 
@@ -75,13 +72,14 @@ fn memory() -> ConnectOptions {
 #[tokio::test]
 async fn schema_waterfall_creates_table_and_seeds() {
     let watcher = Arc::new(Watcher::default());
-    let loaf = Loaf::new(
-        Jam::new("t")
-            .slice(SeaOrmSlice::new(memory()))
-            .slice(NotesSlice)
-            .slice_arc(watcher.clone()),
-    );
-    let report = loaf.start().await.unwrap();
+    let (loaf, report) = Jam::new("t")
+        .slice(SeaOrmSlice::new(memory()))
+        .slice(NotesSlice)
+        .slice_arc(watcher.clone())
+        .load()
+        .await
+        .unwrap();
+    loaf.start().await.unwrap();
     assert!(report.failures.is_empty(), "{:?}", report.failures);
 
     let db = SeaOrmSlice::from_loaf(&loaf).unwrap();
@@ -98,12 +96,13 @@ async fn schema_waterfall_creates_table_and_seeds() {
 #[tokio::test(flavor = "current_thread")]
 async fn contribution_order_does_not_matter() {
     // `tags` comes first in input order, so `tag` is registered before `note`
-    let loaf = Loaf::new(
-        Jam::new("t")
-            .slice(TagsSlice)
-            .slice(SeaOrmSlice::new(memory()))
-            .slice(NotesSlice),
-    );
+    let (loaf, _report) = Jam::new("t")
+        .slice(TagsSlice)
+        .slice(SeaOrmSlice::new(memory()))
+        .slice(NotesSlice)
+        .load()
+        .await
+        .unwrap();
     loaf.start().await.unwrap();
     assert_eq!(loaf.crumb(DB_SCHEMA).unwrap(), ["tags", "notes"]);
 
@@ -133,22 +132,24 @@ async fn contribution_order_does_not_matter() {
 
 #[tokio::test]
 async fn missing_sea_orm_fails_notes_without_panicking() {
-    let loaf = Loaf::new(Jam::new("t").slice(NotesSlice));
-    let report = loaf.start().await.unwrap();
+    let (_loaf, report) = Jam::new("t").slice(NotesSlice).load().await.unwrap();
     assert!(report.loaded.is_empty());
-    assert_eq!(
-        report.failure("notes").unwrap().to_string(),
-        "Missing required dependency - sea-orm"
-    );
+    // the dependency is typed (`Dependency::slice::<SeaOrmSlice>()`), so the
+    // message names the type
+    assert!(matches!(
+        report.failure("notes"),
+        Some(LoadError::MissingDependency { dependency, .. }) if dependency.ends_with("SeaOrmSlice")
+    ));
 }
 
 #[tokio::test]
 async fn shutdown_closes_the_connection() {
-    let loaf = Loaf::new(
-        Jam::new("t")
-            .slice(SeaOrmSlice::new(memory()))
-            .slice(NotesSlice),
-    );
+    let (loaf, _report) = Jam::new("t")
+        .slice(SeaOrmSlice::new(memory()))
+        .slice(NotesSlice)
+        .load()
+        .await
+        .unwrap();
     loaf.start().await.unwrap();
     let before = SeaOrmSlice::from_loaf(&loaf).unwrap();
     loaf.shutdown().await.unwrap();
@@ -164,14 +165,15 @@ async fn shutdown_closes_the_connection() {
 #[tokio::test]
 async fn connect_failure_fails_initialize() {
     let watcher = Arc::new(Watcher::default());
-    let loaf = Loaf::new(
-        Jam::new("t")
-            .slice(SeaOrmSlice::new(ConnectOptions::new(
-                "sqlite:///definitely/not/a/dir/db.sqlite?mode=rw",
-            )))
-            .slice(NotesSlice)
-            .slice_arc(watcher.clone()),
-    );
+    let (loaf, _report) = Jam::new("t")
+        .slice(SeaOrmSlice::new(ConnectOptions::new(
+            "sqlite:///definitely/not/a/dir/db.sqlite?mode=rw",
+        )))
+        .slice(NotesSlice)
+        .slice_arc(watcher.clone())
+        .load()
+        .await
+        .unwrap();
     let e = loaf.start().await.unwrap_err();
     assert!(matches!(&e, Error::Handler { event: "loaf:init", slice, .. } if slice == "sea-orm"));
     assert!(e.source_error().unwrap().downcast_ref::<DbErr>().is_some());
@@ -202,11 +204,12 @@ async fn sqlite_memory_is_per_connection() {
 #[tokio::test]
 async fn note_created_is_a_typed_waterfall() {
     const ALSO_CREATED: Event<note::Model> = NOTE_CREATED;
-    let loaf = Loaf::new(
-        Jam::new("t")
-            .slice(SeaOrmSlice::new(memory()))
-            .slice(NotesSlice),
-    );
+    let (loaf, _report) = Jam::new("t")
+        .slice(SeaOrmSlice::new(memory()))
+        .slice(NotesSlice)
+        .load()
+        .await
+        .unwrap();
     loaf.start().await.unwrap();
     let n = note::Model {
         id: 7,
@@ -216,4 +219,49 @@ async fn note_created_is_a_typed_waterfall() {
     // no observers: the value comes back unchanged
     assert_eq!(loaf.execute(ALSO_CREATED, n.clone(), ()).await.unwrap(), n);
     loaf.shutdown().await.unwrap();
+}
+
+/// Depends on sea-orm and still uses the database in its own SHUTDOWN
+/// handler. That works because SHUTDOWN runs in reverse dependency order.
+#[derive(Default)]
+struct Auditor {
+    seen_at_shutdown: Mutex<Option<usize>>,
+}
+impl Slice for Auditor {
+    fn name(&self) -> &str {
+        "auditor"
+    }
+    fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
+        r.depends(Dependency::slice::<SeaOrmSlice>());
+        r.on_signal(events::SHUTDOWN, |s, cx| async move {
+            let db = SeaOrmSlice::from_loaf(&cx.loaf)?;
+            let n = note::Entity::find()
+                .all(&db)
+                .await
+                .map_err(Error::handler)?
+                .len();
+            *s.seen_at_shutdown.lock().unwrap() = Some(n);
+            Ok(())
+        });
+    }
+}
+
+#[tokio::test]
+async fn dependents_shut_down_before_the_database() {
+    let auditor = Arc::new(Auditor::default());
+    let (loaf, report) = Jam::new("t")
+        .slice_arc(auditor.clone())
+        .slice(SeaOrmSlice::new(memory()))
+        .slice(NotesSlice)
+        .load()
+        .await
+        .unwrap();
+    assert!(report.failures.is_empty(), "{:?}", report.failures);
+    loaf.start().await.unwrap();
+    loaf.shutdown().await.unwrap();
+    assert_eq!(*auditor.seen_at_shutdown.lock().unwrap(), Some(1));
+    assert_eq!(
+        loaf.crumb(events::SHUTDOWN).unwrap(),
+        ["auditor", "sea-orm"]
+    );
 }

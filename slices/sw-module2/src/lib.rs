@@ -32,21 +32,17 @@ impl Slice for Module2 {
         "module2"
     }
 
-    fn dependencies(&self) -> Vec<Dependency> {
-        vec![
-            Dependency::on(RANDOM_FUNCTION)
-                .required_before(["module1"])
-                .into(),
-            Dependency::name("module3"),
-        ]
-    }
-
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(NEW_INITIALIZE, |s, _loaf, (), _| async move {
+        // For RANDOM_FUNCTION, run after module1. For every event, run after
+        // module3 (named by string, like the TS original, so this crate does
+        // not need to depend on sw-module3).
+        r.depends(Dependency::on(RANDOM_FUNCTION).required_before(["module1"]))
+            .depends("module3");
+        r.on_signal(NEW_INITIALIZE, |s, _cx| async move {
             (s.out)("[module2](NewEvents.Initialize)".into());
             Ok(())
         });
-        r.on(RANDOM_FUNCTION, |s, _loaf, prev: String, _| async move {
+        r.on(RANDOM_FUNCTION, |s, _cx, prev: String| async move {
             (s.out)(format!(
                 "  [module2](NewEvents.RandomFunction) - prevResult {prev}"
             ));

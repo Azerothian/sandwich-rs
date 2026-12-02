@@ -1,0 +1,755 @@
+# sandwich-rs specification
+
+This document describes how sandwich-rs **behaves today**: its execution
+model, its rules and its public API. The design rationale and phased plan are
+in [`sandwich-rs.md`](sandwich-rs.md), and the user-facing overview is in the
+[README](../README.md). If this document and the code disagree, the tests
+under `sandwich/tests/` decide.
+
+- **Reference implementation:** [Azerothian/sandwich](https://github.com/Azerothian/sandwich)
+  package `1.1.1`, commit `223a80a` (the last commit before upstream's v2).
+- **Scope:** plan phases 0, 1, 2 and 2b, plus an API revision that fits the
+  model to Rust (§12). Phase 4 extensions are not implemented.
+- **Toolchain:** Rust 2021, stable 1.85 or later, tokio 1.x.
+
+## Contents
+
+1. [Core concepts](#1-core-concepts)
+2. [Keys: events and signals](#2-keys-events-and-signals)
+3. [Slices](#3-slices)
+4. [Lifecycle](#4-lifecycle)
+5. [Dependency system](#5-dependency-system)
+6. [Crumb system](#6-crumb-system)
+7. [Chain execution](#7-chain-execution)
+8. [Errors](#8-errors)
+9. [Concurrency and runtime](#9-concurrency-and-runtime)
+10. [Public API reference](#10-public-api-reference)
+11. [Slice crates in this workspace](#11-slice-crates-in-this-workspace)
+12. [Differences from sandwich 1.1.1](#12-differences-from-sandwich-111)
+13. [Conformance tests](#13-conformance-tests)
+
+---
+
+## 1. Core concepts
+
+| Term | sandwich (TS) | sandwich-rs |
+| --- | --- | --- |
+| **Jam** | The config object | `sandwich::Jam`, the **pre-load builder**: a name, slices in input order, and the crumb allow and restrict lists. `Jam::load()` consumes it. |
+| **Loaf** | The engine | `sandwich::Loaf`, the **loaded** engine, returned by `Jam::load()`. A cheap-to-clone handle (`Arc` inside) that is `Send + Sync`. |
+| **Slice** | A module object or class | A type implementing `sandwich::Slice`, usually one per crate. |
+| **Toast** | A loaded, normalised slice | Internal. A slice plus its registered handlers and normalised dependencies. |
+| **Crumb** | An event name plus its ordered handlers | An allowed key name that has a sorted handler chain. See `Loaf::crumbs()`. |
+| **Event** | A string key | `Event<T, A>`: a typed waterfall key. |
+| — | `ignoreReturn` events | `Signal<A>`: a typed notification key. |
+| **Chains** | The `Chains` base class | Internal and owned by the `Loaf`, with one typed chain per key. |
+| **Kitchen** | `kitchen.ts` | `sandwich::deps` (normalise, check, sort) and `sandwich::graph` (the topological sort). |
+
+Slices are compiled in. The app depends on slice crates in `Cargo.toml`, lists
+slice values in a `Jam`, and loads it. Nothing is loaded at runtime.
+
+---
+
+## 2. Keys: events and signals
+
+### 2.1 Two kinds of key
+
+```rust
+pub struct Event<T, A = ()>;   // waterfall
+pub struct Signal<A = ()>;     // notification
+// both: pub const fn new(name: &'static str) -> Self; pub const fn name(&self) -> &'static str;
+```
+
+| | `Event<T, A>` | `Signal<A>` |
+| --- | --- | --- |
+| Handler gets | its slice, `Ctx<A>` and the previous `T` | its slice and `Ctx<A>` |
+| Handler returns | `Result<T, Error>`, the next value | `Result<(), Error>` |
+| Run with | `execute`, `condition`, `all` | `emit`, `emit_all` |
+| sandwich analogue | a normal crumb | a crumb with `ignoreReturn: true` |
+
+- `A` is the **shared args** (sandwich's `...args`). It is passed once per
+  call, and every handler gets the same `Arc<A>` through `Ctx::args`.
+- Both kinds are `Copy` whatever `T` and `A` are, and both are `Send + Sync`.
+- Both implement the sealed trait `Key`, which crumb configuration takes
+  (`allow`, `ignore`, `lock`, `crumb`, `Dependency::on`, and so on).
+- The crate that defines a key owns its types. Define each key once, as a
+  `pub const`.
+
+### 2.2 Built-in lifecycle events
+
+These names are part of the sandwich format and are kept verbatim. All six
+are signals.
+
+| Constant (`sandwich::events::`) | Name | Type | Emitted by |
+| --- | --- | --- | --- |
+| `LOAD` | `loaf:load` | `Signal` | `Jam::load()`, once per slice, in input order |
+| `INITIALIZE` | `loaf:init` | `Signal` | `initialize()` |
+| `READY` | `loaf:rdy` | `Signal` | `ready()` |
+| `SHUTDOWN` | `loaf:signal:-1` | `Signal` | `shutdown()`, in **reverse** dependency order |
+| `UNCAUGHT_ERROR` | `loaf:error` | `Signal<Error>` | a failing `initialize()` or `ready()` |
+| `UNHANDLED_REJECTION` | `loaf:error:rejected-fly` | `Signal<Error>` | a panicking handler |
+
+`events::ALL` lists the six names. All of them are allowed crumbs by default.
+
+### 2.3 Type binding
+
+The `Loaf` binds each key name to one `(Value, Args)` type pair, keyed by
+`TypeId`. The value is `T` for an `Event<T, A>` and `()` for a `Signal<A>`.
+So `Signal<A>` and `Event<(), A>` share a binding and are interchangeable.
+
+- The built-in events are bound when the `Loaf` is created.
+- A slice's handlers bind their keys during `load()`, in input order. A slice
+  whose handler disagrees with an existing binding fails with
+  `LoadError::EventTypeMismatch`, and none of its handlers are kept.
+- `push`, `unshift`, `push_signal` and `unshift_signal` bind, or check, the
+  key's type. A conflict returns `Err(Error::EventTypeMismatch)`.
+- `execute`, `condition`, `all`, `emit` and `emit_all` check the caller's key
+  against the binding and return `Err(Error::EventTypeMismatch)` on a
+  conflict.
+- A binding stays once it is made, even if the slice that made it later fails
+  a dependency check.
+
+---
+
+## 3. Slices
+
+### 3.1 The `Slice` trait
+
+```rust
+pub trait Slice: Any + Send + Sync + 'static {
+    fn name(&self) -> &str;
+    fn register(self: Arc<Self>, r: &mut Registrar<Self>) where Self: Sized;
+}
+```
+
+- `name` is a unique id. It is used in string dependencies, crumb lists and
+  errors.
+- `register` declares **everything** the slice contributes: handlers,
+  dependencies, and crumb `allow` and `ignore` rules. It is called exactly
+  once, during `load()`, in input order.
+
+### 3.2 The `Registrar`
+
+```rust
+impl<S: Slice> Registrar<S> {
+    pub fn on<T, A, F, Fut>(&mut self, ev: Event<T, A>, f: F) -> &mut Self
+        where F: Fn(Arc<S>, Ctx<A>, T) -> Fut, Fut: Future<Output = Result<T, Error>>;
+    pub fn on_signal<A, F, Fut>(&mut self, sig: Signal<A>, f: F) -> &mut Self
+        where F: Fn(Arc<S>, Ctx<A>) -> Fut, Fut: Future<Output = Result<(), Error>>;
+    pub fn depends(&mut self, dep: impl Into<Dependency>) -> &mut Self;  // §5
+    pub fn allow(&mut self, key: impl Key) -> &mut Self;                 // §6, applies to all slices
+    pub fn ignore(&mut self, key: impl Key) -> &mut Self;                // §6, this slice only
+    pub fn slice(&self) -> &Arc<S>;
+}
+pub struct Ctx<A = ()> { pub loaf: Loaf, pub args: Arc<A> }
+```
+
+(All closures and futures must also be `Send + Sync + 'static` and `Send +
+'static` respectively.)
+
+**Handler call contract:** `f(slice, cx, prev)` for an event, and
+`f(slice, cx)` for a signal.
+
+- `slice` is the slice's own `Arc<S>`, sandwich's `this` and last argument.
+- `cx.loaf` is a handle to the running `Loaf`.
+- `cx.args` is the call's shared `Arc<A>`.
+- `prev` is the previous handler's result, or the start value.
+
+Handler futures are `'static + Send`: they own their `Arc`s, so no borrow
+crosses an `.await`. Keep slice state behind the slice's own interior
+mutability (`Mutex`, atomics, `OnceLock`). The handler closure itself is
+called inside the handler's future, so a panic while building the future is
+caught like any other handler panic (§7.7).
+
+Registering the same key twice from one slice fails that slice with
+`LoadError::DuplicateHandler`. A panic inside `register` fails that slice with
+`LoadError::RegisterPanicked`.
+
+---
+
+## 4. Lifecycle
+
+```rust
+let (loaf, report) = Jam::new("app").slice(A).slice(B).load().await?;  // configure + load
+loaf.start().await?;                                                   // initialize + ready
+loaf.shutdown().await?;
+```
+
+The lifecycle is a **typestate**. Crumb configuration exists only on `Jam`.
+`Jam::load()` consumes the jam, and a `Loaf` only exists once loading has
+finished. So configuring crumbs after load and loading twice can't be
+expressed.
+
+### 4.1 `Jam::load()`
+
+`Jam::load()` returns `Result<(Loaf, LoadReport), LoadError>`. The steps run
+in this order:
+
+1. **Build.** For each slice, in input order:
+   - A name already taken by an earlier slice fails with `DuplicateSlice`.
+   - `register` runs. A registration error or a panic fails the slice.
+   - Key types are checked and bound (§2.3). A conflict fails the slice with
+     `EventTypeMismatch`.
+2. **Resolve typed dependencies.** Each `Dependency::slice::<S>()` becomes the
+   name of the first built slice of type `S`. If there is none, it becomes
+   `S`'s type name, which then counts as missing.
+3. **Normalise** each slice's dependencies (§5.2).
+4. **Cascade** the requirement checks (§5.4).
+5. **Allow.** Every surviving slice's `allow` keys are added to the allow
+   list.
+6. **Expose.** Surviving slices become visible to `Loaf::get`, so `LOAD`
+   handlers can find each other.
+7. **`LOAD` handlers.** Each surviving slice's `LOAD` handler runs, in input
+   order. It is called directly, whatever the allow list says. A failing or
+   panicking `LOAD` fails only that slice, with `LoadError::LoadHandler`, and
+   the other slices still load.
+8. **Cascade** again.
+9. **Crumb names.** For each slice in input order, and each of its handlers in
+   registration order, the key name becomes a crumb if it is allowed and not
+   restricted. Each name is kept once, in first-seen order.
+10. **Global order.** `sorted_slice_names` is the sort with only the unscoped
+    rules (§5.5).
+11. **Per-crumb chains.** For each crumb, the slices are sorted with the rules
+    that apply to it. For `SHUTDOWN` that order is then **reversed**. The
+    slices are filtered to those that have a handler for the crumb and don't
+    `ignore` it, and their handlers become the crumb's chain.
+12. A dependency cycle in step 10 or 11 returns `Err(LoadError::Cycle)`.
+    Otherwise `load()` returns the `Loaf` and
+    `LoadReport { loaded, failures }`.
+
+`LOAD` is also an allowed crumb, so a later `loaf.emit(events::LOAD, ())`
+runs the `LOAD` handlers again, in sorted order. This matches sandwich.
+
+### 4.2 `initialize()`, `ready()` and `start()`
+
+`initialize()` and `ready()` both emit their signal. If that fails, they emit
+`UNCAUGHT_ERROR` with the error as `args`. Then:
+
+- If `UNCAUGHT_ERROR` itself fails, they return **its** error.
+- Otherwise they return the **original** error.
+
+`ready()` behaves the same as `initialize()`, following the jest suite. A
+failing handler stops the rest of the chain. Slices that already started are
+not shut down automatically. The caller still holds the `Loaf`, so it can call
+`shutdown()`.
+
+`start()` is `initialize()` followed by `ready()`.
+
+### 4.3 `shutdown()`
+
+`shutdown()` emits `SHUTDOWN` in **reverse dependency order**: a slice shuts
+down before the slices it depends on, so it can still use them. `shutdown()`
+returns the chain's result and does not route errors to `UNCAUGHT_ERROR`.
+
+### 4.4 Failure routing summary
+
+| Situation | Result |
+| --- | --- |
+| Duplicate slice name | The second slice goes into `failures` (`LoadError::DuplicateSlice`). |
+| Conflicting key type | The later slice goes into `failures` (`LoadError::EventTypeMismatch`). |
+| Duplicate handler in one slice | That slice goes into `failures` (`LoadError::DuplicateHandler`). |
+| `register` panics | That slice goes into `failures` (`LoadError::RegisterPanicked`). |
+| Missing required, typed or `oneOf` dependency | That slice goes into `failures`, and slices that need it cascade. |
+| `LOAD` handler fails or panics | That slice goes into `failures` (`LoadError::LoadHandler`), with a cascade. |
+| Dependency cycle | `load()` returns `Err(LoadError::Cycle)`. |
+| `initialize` or `ready` handler fails | `UNCAUGHT_ERROR` runs, then `Err` is returned. |
+| Error from a handler in a user `execute` or `emit` | `Err(Error::Handler { event, slice, source })`. It is not routed anywhere. |
+| A handler panics (in any chain) | `UNHANDLED_REJECTION` runs, then `Err(Error::HandlerPanicked)` is returned. |
+
+`load()` never panics because of one bad slice.
+
+---
+
+## 5. Dependency system
+
+### 5.1 Forms
+
+Slices declare dependencies with `r.depends(..)`.
+
+```rust
+pub enum Dependency {
+    Name(String),         // "x": x is required and runs before me, for every event
+    Slice { .. },         // the same, naming the slice by Rust type: Dependency::slice::<X>()
+    OneOf(Vec<String>),   // at least one must be loaded; this is a requirement only
+    Info(DependencyInfo), // a full rule set
+}
+pub struct DependencyInfo {
+    pub module_name: Option<String>, // whose rules these are; defaults to the declaring slice
+    pub event: Option<String>,       // scope to one crumb; None means every crumb
+    pub required: Rules,             // a missing name fails the declaring slice
+    pub optional: Rules,             // a missing name is dropped silently
+}
+pub struct Rules { pub before: Vec<String>, pub after: Vec<String>, pub incompatible: Vec<String> }
+```
+
+Builders:
+
+- `"x"` (through `From<&str>`) or `Dependency::name("x")`.
+- `Dependency::slice::<X>()`. It is typed, so a misspelled name can't happen,
+  but the declaring crate must depend on `X`'s crate. Use a string name to
+  avoid that crate dependency (as `sw-module2` does).
+- `Dependency::one_of(["a", "b"])`.
+- `Dependency::on(KEY)`, `Dependency::on_name("event")` or
+  `Dependency::rules()` (unscoped). These return a `DependencyInfo`, which
+  chains `.module_name(..)`, `.required_before(..)`, `.required_after(..)`,
+  `.optional_before(..)` and `.optional_after(..)`. `depends` takes it
+  directly.
+
+### 5.2 Normalisation (`deps::normalise`)
+
+This mirrors sandwich's `getDependencyInfos`:
+
+- Each `Info` keeps its position. A missing `module_name` is set to the
+  declaring slice.
+- All `Name`s are collected into **one trailing** info:
+  `{ module_name: me, required: { before: [names…] } }`. `load()` has
+  already resolved `Slice` entries to names. Unresolved ones are treated as
+  their type name.
+- `OneOf` groups are kept apart as requirements only.
+- Infos with no `required` and no `optional` names are dropped.
+
+### 5.3 Semantics
+
+- `before: [X]` adds the edge **X → me**: X runs first.
+- `after: [X]` adds the edge **me → X**: X runs after me.
+- `required` and `optional` order things the same way. They differ only in
+  how a missing name is handled.
+- A `required` name that is not loaded fails the declaring slice with
+  `Missing required dependency - X`. This includes event-scoped `required`
+  rules, whatever crumb is being sorted.
+- An `optional` name that is not loaded is ignored.
+- A `oneOf` group with no loaded member fails the declaring slice with
+  `Missing at least one of the required dependencies - a, b`. A `oneOf` never
+  adds an edge.
+- `incompatible` is stored but **not enforced** (Phase 4).
+- An info whose `module_name` names a slice that is not loaded adds no edges.
+  Its `required` names are still checked against the declaring slice.
+
+### 5.4 Requirement cascade
+
+The requirement checks repeat until a pass finds no failure. Each pass removes
+the first slice, in input order, whose requirements are not met by the slices
+still present. So if `c` needs `b`, `b` needs `a`, and `a` needs a missing
+slice, then `a`, `b` and `c` all fail, in that order.
+
+### 5.5 Sorting (`deps::sort_by_dependency_info`)
+
+Rules that apply to a sort:
+
+- **Global sort** (`event = None`): unscoped infos only.
+- **Crumb sort** (`event = Some(e)`): unscoped infos, plus infos scoped to `e`.
+
+The algorithm is Kahn's algorithm, ported exactly from `topo-graph.ts`:
+
+1. Vertices are the slice indexes, in input order.
+2. Edges are added as in §5.3, with duplicates removed per info.
+3. The indegree map is built by walking the vertices in insertion order. A
+   vertex is added to the map the first time it is seen, either as a vertex
+   or as the target of an edge. The initial **FIFO** queue holds the
+   zero-indegree vertices in that map's order.
+4. Each vertex taken from the queue is appended to the result. Each of its
+   edge targets loses one indegree and joins the back of the queue at zero.
+
+Unconstrained slices therefore keep their input order. If the result is
+shorter than the vertex count, the sort fails with
+`LoadError::Cycle(CycleError { event, sorted, unsorted })`. Its Display starts
+with `Graph has a cycle. Topological sorting is not possible.`.
+`sandwich::graph::TopologicalGraph` exposes the raw sort.
+
+### 5.6 Worked example (the README complex example)
+
+The input order is `module3, module1, module2`. `module2` declares
+`Dependency::on(RANDOM_FUNCTION).required_before(["module1"])` and
+`"module3"`.
+
+| Crumb | Edges | Order |
+| --- | --- | --- |
+| `module1:initialize` | module3 → module2 | module3, module1, module2 |
+| `module1:random-func` | module3 → module2, module1 → module2 | module3, module1, module2 |
+| `loaf:signal:-1` (if handled) | module3 → module2 | reversed: module2, module1, module3 |
+
+---
+
+## 6. Crumb system
+
+Crumbs are **deny-by-default**. A key becomes a crumb only if its name is on
+the allow list and not on the restricted list.
+
+| Source | Effect |
+| --- | --- |
+| Built-in events | Allowed by `Jam::new`. |
+| `Jam::allow(KEY)` | Allows the key, without duplicates (sandwich's `crumbNames` / `allowCrumb`). |
+| `Jam::disallow(KEY)` | Removes the key, built-in events included. |
+| `Jam::restrict(KEY)` | The key never becomes a crumb, even if allowed. |
+| `Jam::unrestrict(KEY)` | Undoes `restrict`. |
+| `Registrar::allow(KEY)` | Allowed for **all** slices during `load()`. |
+| `Registrar::ignore(KEY)` | Leaves out that slice's own handler only. The crumb still exists for other slices. |
+
+The `Jam` calls apply in the order they are written. Slice `allow`s are added
+during `load()`, after every `Jam` call. A handler for a key that is not
+allowed is registered and type-bound, but it is never put in a chain, and
+running that key returns the start value (or `Ok(())`).
+
+`Loaf::crumbs()` returns `BTreeMap<name, ordered slice names>` for every built
+crumb, including crumbs whose list is empty because every handler was ignored.
+`Loaf::crumb(KEY)` and `Loaf::crumb_by_name(name)` return one crumb's list.
+For `SHUTDOWN` the list is in reverse dependency order.
+
+---
+
+## 7. Chain execution
+
+### 7.1 `execute`: sequential waterfall
+
+```rust
+async fn execute<T, A>(&self, ev: Event<T, A>, start: T, args: A) -> Result<T, Error>
+```
+
+- Each handler is awaited in chain order, one at a time. They never run
+  concurrently.
+- Each handler gets the previous result. The first gets `start`.
+- If the key has no chain, `execute` returns `Ok(start)`.
+- Values move through the chain without being cloned or boxed.
+- The first error stops the chain and is returned (§8.3).
+
+### 7.2 `condition`: waterfall with an early stop
+
+```rust
+async fn condition<T, A, P: FnMut(&T) -> bool + Send>(&self, ev, pred: P, start: T, args: A) -> Result<T, Error>
+```
+
+`condition` works like `execute`, but stops after the first handler whose
+result makes `pred` true, and returns that result. If no result matches, it
+returns the last handler's result. If the key has no chain, it returns
+`start`.
+
+### 7.3 `all`: concurrent waterfall handlers
+
+```rust
+async fn all<T: Clone, A>(&self, ev: Event<T, A>, start: T, args: A) -> Result<Vec<T>, Error>
+```
+
+- Every handler is started with its own clone of `start`. The handlers are
+  driven **concurrently on the current task**. Nothing is spawned, so no
+  runtime is needed, but there is no multi-thread parallelism.
+- Results are returned in **chain order**.
+- If any handler fails, `all` waits for every handler to finish, then returns
+  the first error in chain order.
+- If the key has no chain, `all` returns `Ok(vec![])`.
+
+### 7.4 `emit` and `emit_all`: signals
+
+```rust
+async fn emit<A>(&self, sig: Signal<A>, args: A) -> Result<(), Error>      // sequential
+async fn emit_all<A>(&self, sig: Signal<A>, args: A) -> Result<(), Error>  // concurrent, as `all`
+```
+
+`emit` runs every handler in order, with the same `Arc<A>`, and the first
+error stops the chain. `emit_all` drives the handlers concurrently, like
+`all`. Neither needs `A: Clone`.
+
+### 7.5 Managing chains
+
+| Method | Behaviour |
+| --- | --- |
+| `push(ev, label, f)` / `push_signal(sig, label, f)` | Appends a free-standing handler: `f(cx, prev)` for an event, `f(cx)` for a signal. `label` is the "slice" name used in errors. |
+| `unshift(..)` / `unshift_signal(..)` | Prepends a handler. It creates the chain if it doesn't exist. |
+| `clear(key)` | Removes every handler. |
+| `lock(key)` / `unlock(key)` / `is_locked(key)` | While a key is locked, `push`, `unshift` and `clear` are silent no-ops. Locking a key that has no chain yet keeps it from being created. |
+| `handler_count(key)` | The current chain length. |
+
+`push`, `unshift` and their signal forms return `Result`, because of the type
+binding in §2.3. They ignore the allow list, as in sandwich.
+
+### 7.6 Snapshots, storage and re-entrancy
+
+Each key's chain is stored as a typed `Arc<[Arc<Handler<T, A>>]>` behind one
+type-erased box. A call:
+
+1. takes a read lock;
+2. downcasts the chain **once** to its typed form and clones the `Arc`;
+3. releases the lock;
+4. only then runs the handlers.
+
+Two things follow from that:
+
+- Handlers may call back into the `Loaf`: `execute`, `emit`, `push`, `lock`
+  and so on. A call that is already running keeps using its snapshot, and
+  changes apply from the next call.
+- Re-entrant calls are supported up to `MAX_DEPTH` (64) levels of nesting.
+  Depth is tracked in a tokio task-local, which `all` and `emit_all` carry
+  into each concurrent handler. Going deeper returns
+  `Err(RecursionLimit { event, depth: 64 })`.
+
+### 7.7 Panics
+
+Every handler future is polled inside `catch_unwind`. Building the future
+counts too, because the handler closure runs inside it. A panic:
+
+1. becomes `Error::HandlerPanicked { event, slice, message }`;
+2. emits `UNHANDLED_REJECTION` with that error, unless the panic came from an
+   `UNHANDLED_REJECTION` handler. Any failure of the rejection chain itself is
+   ignored;
+3. is returned as `Err`, so it stops the chain like any other error.
+
+When `INITIALIZE` panics, both `UNHANDLED_REJECTION` and then `UNCAUGHT_ERROR`
+run. The Rust panic hook still prints the panic to stderr.
+
+---
+
+## 8. Errors
+
+There are two error types. `LoadError` covers problems found while loading
+slices; `Error` covers everything at runtime. Both are `Clone`, `Send`,
+`Sync` and `'static`, and both implement `std::error::Error`.
+
+### 8.1 `LoadError` (the `LoadReport` and `Jam::load`)
+
+| Variant | When | Display |
+| --- | --- | --- |
+| `MissingDependency { slice, dependency }` | A required name or typed slice is missing | `Missing required dependency - X` |
+| `MissingOneOf { slice, options }` | No `oneOf` member is loaded | `Missing at least one of the required dependencies - a, b` |
+| `DuplicateSlice(name)` | A second slice has the same name | |
+| `DuplicateHandler { slice, event }` | One slice handles the same key twice | |
+| `EventTypeMismatch { event, expected, found }` | A type binding conflict (§2.3) | |
+| `RegisterPanicked { slice, message }` | `register` panicked | |
+| `LoadHandler(Error)` | The slice's `LOAD` handler failed or panicked | the inner error |
+| `Cycle(CycleError)` | The dependency graph has a cycle; this fails the whole `load()` | `Graph has a cycle. Topological sorting is not possible. …` |
+
+### 8.2 `Error` (runtime)
+
+| Variant | When |
+| --- | --- |
+| `EventTypeMismatch { event, expected, found }` | A call or `push` used the wrong key type |
+| `Handler { event, slice, source }` | A handler returned an error. Display: `` `event` handler in slice `slice` failed: source `` |
+| `HandlerPanicked { event, slice, message }` | A handler panicked |
+| `RecursionLimit { event, depth }` | Nesting went past `MAX_DEPTH` |
+| `SliceNotFound(name)` | Returned by `Error::missing` |
+| `NotReady(what)` | A slice resource isn't available (for example a DB before connect or after close) |
+| `Load(Arc<LoadError>)` | A `LoadError` converted with `?` (`From<LoadError> for Error`) |
+| `Custom(source)` | An error from slice code that is not yet attributed |
+
+The `Display` strings for the missing-dependency and cycle errors match
+sandwich exactly.
+
+### 8.3 Constructors and attribution
+
+- `Error::handler(e)` wraps any `std::error::Error + Send + Sync` as `Custom`
+  and keeps it as the source.
+- `ResultExt::handler_err()` does the same for a `Result`:
+  `db.insert(..).await.handler_err()?`.
+- `Error::msg("…")` creates a `Custom` error from a message.
+- `Error::missing(name)` creates a `SliceNotFound` error.
+- When a `Custom` error leaves a handler, the engine turns it into
+  `Handler { event, slice, source }`. Every other variant passes through
+  unchanged. A `?` on a nested `cx.loaf.execute(..)` therefore keeps the
+  innermost attribution.
+- `source_error()` returns the source of a `Handler` or `Custom` error, so
+  callers can `downcast_ref::<DbErr>()`.
+
+### 8.4 `LoadReport`
+
+```rust
+#[must_use]
+pub struct LoadReport { pub loaded: Vec<String>, pub failures: Vec<SliceFailure> }
+pub struct SliceFailure { pub slice: String, pub error: LoadError }
+impl LoadReport { pub fn failure(&self, slice: &str) -> Option<&LoadError>; }
+```
+
+`loaded` lists the loaded slices in input order. `failures` lists failed
+slices in the order they failed. Ignoring a `LoadReport` gives a compiler
+warning.
+
+---
+
+## 9. Concurrency and runtime
+
+- The engine never spawns tasks and starts no runtime of its own. Loading,
+  `execute`, `all`, `emit` and the rest can be driven by any executor. tokio
+  is used only for its task-local, which tracks the recursion depth. Handlers
+  that use tokio I/O or timers still need a tokio runtime.
+- Tests run under both `current_thread` and `multi_thread`. One test drives
+  `load`, `all` and `emit_all` with no runtime at all.
+- State lives in a `std::sync::RwLock`. **No lock is held across an
+  `.await`**, and `clippy::await_holding_lock` is denied workspace-wide. A
+  poisoned lock is recovered, never unwrapped.
+- A single `Loaf` can be cloned freely and used from many tasks at once. A
+  stress test runs 200 concurrent `execute` calls.
+- The `sandwich` crate depends only on `tokio` with the `rt` and `sync`
+  features.
+
+---
+
+## 10. Public API reference
+
+```rust
+// sandwich
+pub use {Event, Signal, Key, events, Slice, Registrar, Ctx, Dependency, DependencyInfo,
+         Rules, Jam, Loaf, LoadReport, SliceFailure, Error, LoadError, CycleError,
+         ResultExt, Source, BoxFuture, MAX_DEPTH};
+pub mod deps;   // normalise, check_required, check_normalised, sort_by_dependency_info, Normalised
+pub mod graph;  // TopologicalGraph, GraphError, AdjacencyError
+
+impl Jam {
+    fn new(name) -> Self;                         fn name(&self) -> &str;
+    fn slice<S: Slice>(self, s: S) -> Self;       fn slice_arc<S: Slice>(self, s: Arc<S>) -> Self;
+    fn allow(self, impl Key) -> Self;             fn disallow(self, impl Key) -> Self;
+    fn restrict(self, impl Key) -> Self;          fn unrestrict(self, impl Key) -> Self;
+    async fn load(self) -> Result<(Loaf, LoadReport), LoadError>;
+}
+
+impl Loaf {
+    fn name(&self) -> &str;
+    // lifecycle
+    async fn start(&self) -> Result<(), Error>;   // initialize + ready
+    async fn initialize(&self) -> Result<(), Error>;
+    async fn ready(&self) -> Result<(), Error>;
+    async fn shutdown(&self) -> Result<(), Error>;
+    // events (waterfall)
+    async fn execute<T, A>(&self, Event<T, A>, T, A) -> Result<T, Error>;
+    async fn condition<T, A, P>(&self, Event<T, A>, P, T, A) -> Result<T, Error>;
+    async fn all<T: Clone, A>(&self, Event<T, A>, T, A) -> Result<Vec<T>, Error>;
+    // signals
+    async fn emit<A>(&self, Signal<A>, A) -> Result<(), Error>;
+    async fn emit_all<A>(&self, Signal<A>, A) -> Result<(), Error>;
+    // chains
+    fn push(&self, Event<T, A>, label: &str, f) -> Result<(), Error>;
+    fn unshift(&self, Event<T, A>, label: &str, f) -> Result<(), Error>;
+    fn push_signal(&self, Signal<A>, label: &str, f) -> Result<(), Error>;
+    fn unshift_signal(&self, Signal<A>, label: &str, f) -> Result<(), Error>;
+    fn clear(&self, impl Key);   fn lock(&self, impl Key);   fn unlock(&self, impl Key);
+    fn is_locked(&self, impl Key) -> bool;   fn handler_count(&self, impl Key) -> usize;
+    // introspection
+    fn get<S: Slice>(&self) -> Option<Arc<S>>;                      // first loaded slice of type S
+    fn get_named<S: Slice>(&self, name: &str) -> Option<Arc<S>>;    // None if missing or another type
+    fn crumbs(&self) -> BTreeMap<&'static str, Vec<String>>;
+    fn crumb(&self, impl Key) -> Option<Vec<String>>;
+    fn crumb_by_name(&self, &str) -> Option<Vec<String>>;
+    fn sorted_slice_names(&self) -> Vec<String>;
+}
+```
+
+`get` and `get_named` see slices from step 6 of `load()` onwards (§4.1), which
+includes `LOAD` handlers. Slices that fail later in `load()` disappear from
+them when `load()` finishes.
+
+---
+
+## 11. Slice crates in this workspace
+
+### 11.1 `sw-module1`, `sw-module2`, `sw-module3`
+
+These are the README complex example, one slice per crate.
+
+- **`sw-module1`** owns `NEW_INITIALIZE: Signal` (`module1:initialize`) and
+  `RANDOM_FUNCTION: Event<String>` (`module1:random-func`), and `allow`s both.
+  Its `INITIALIZE` handler emits `NEW_INITIALIZE`. Its `NEW_INITIALIZE`
+  handler executes `RANDOM_FUNCTION` starting from `"start"` and prints the
+  result.
+- **`sw-module2`** depends on `sw-module1` for the keys. It declares
+  `Dependency::on(RANDOM_FUNCTION).required_before(["module1"])` and
+  `"module3"`. `module3` is named by string, so `sw-module2` doesn't depend on
+  the `sw-module3` crate.
+- **`sw-module3`** has no dependencies.
+- Each slice has `new()`, which prints to stdout, and `with_output(Output)`,
+  which tests use to capture the output. `Output` is
+  `Arc<dyn Fn(String) + Send + Sync>`.
+
+`cargo run -p sandwich --example complex` prints:
+
+```
+[module3](NewEvents.Initialize)
+[module1](NewEvents.Initialize) - start
+  [module3](NewEvents.RandomFunction) - prevResult start
+  [module1](NewEvents.RandomFunction) - prevResult module3
+  [module2](NewEvents.RandomFunction) - prevResult module1
+[module1](NewEvents.Initialize) - execute(NewEvents.RandomFunction) - result module2
+[module2](NewEvents.Initialize)
+```
+
+`cargo run -p sandwich --example basic` prints `Initialize`, `Ready` and
+`Shutdown`.
+
+### 11.2 `sw-sea-orm`
+
+This slice is named `sea-orm` and uses SeaORM 2.0.4. It is not in
+`default-members`.
+
+| Item | Specification |
+| --- | --- |
+| `DB_SCHEMA` | `Event<SchemaBuilder>` (`sea-orm:schema`). A waterfall: each contributor calls `.register(Entity)` and returns the builder. It is allowed by this slice. |
+| `DB_READY` | `Signal` (`sea-orm:ready`). It is emitted after the schema is applied, and is allowed by this slice. |
+| `SeaOrmSlice::new(opts)` | Takes `impl Into<ConnectOptions>`. Use `.schema_mode(SchemaMode)` to change the mode. |
+| `SchemaMode` | `Apply` (the default), `None`, or `Sync` (only with the crate feature `schema-sync`). |
+| `INITIALIZE` handler | Connects, executes `DB_SCHEMA` starting from `db.get_schema_builder()`, then applies or syncs the schema per the mode, stores the connection, and emits `DB_READY`. A connection or schema error fails `initialize()` with a `DbErr` source. |
+| `SHUTDOWN` handler | Takes the stored connection and closes it. Because `SHUTDOWN` runs in reverse order, slices that depend on `sea-orm` have already shut down and could still use the database. Handles cloned earlier now see a closed pool. |
+| `db()` | Returns an owned `DatabaseConnection`, or `Err(NotReady)` before connect and after shutdown. |
+| `SeaOrmSlice::from_loaf(&loaf)` | `loaf.get::<SeaOrmSlice>()?.db()`. |
+
+Facts confirmed by tests:
+
+- `SchemaBuilder: Send + 'static`. A compile-time assertion in the crate
+  checks this.
+- `sqlite::memory:` gives each pooled connection its own database. Use
+  `max_connections(1)` with an in-memory database.
+- SeaORM orders foreign keys itself, so `DB_SCHEMA` contribution order doesn't
+  matter.
+
+### 11.3 `sw-notes`
+
+This slice is named `notes`. It declares
+`Dependency::slice::<SeaOrmSlice>()` and `allow`s
+`NOTE_CREATED: Event<note::Model>` (`notes:created`).
+
+- On `DB_SCHEMA` it registers `note::Entity` (`id`, `title`, `body`).
+- On `DB_READY` it inserts the note `hello` / `from a slice` and executes
+  `NOTE_CREATED` with the inserted model, so other slices can observe it.
+
+`cargo run -p sw-notes --example notes` prints `1 hello — from a slice`.
+
+---
+
+## 12. Differences from sandwich 1.1.1
+
+| sandwich 1.1.1 | sandwich-rs | Why |
+| --- | --- | --- |
+| Values are untyped `any`. | Keys are typed: `Event<T, A>` and `Signal<A>`. Types are checked at load. | Plan §4.1 |
+| `setOptions({ ignoreReturn })` makes every handler get the start value. | Such events are `Signal`s: handlers get shared args and return `()`. There is no options API. | Rust fit: no runtime clone, no option state |
+| Lifecycle handlers get the Loaf as their value and `return loaf`. | Lifecycle events are signals, and handlers get the `Loaf` through `Ctx`. | Plan §4.1 |
+| `allowCrumb`, `restrictCrumb` and so on are called on the Loaf before `load()`. | They are `Jam` builder methods, and `Jam::load()` consumes the jam (a typestate). | Rust fit: misuse cannot compile |
+| A slice object carries `dependencies`, `allow` and `ignore` properties. | They are declared in `register` through the `Registrar`, with typed keys and optional typed slice references. | Rust fit: one place, no strings |
+| `SHUTDOWN` runs in dependency order. | `SHUTDOWN` runs in **reverse** dependency order. | Dependents must stop before what they use |
+| `loaf.get(name)` | `loaf.get::<S>()` by type, or `loaf.get_named::<S>(name)`. | Rust fit |
+| `all()` uses `Promise.all`. | `all()` / `emit_all()` drive handlers concurrently on the current task, with no spawning and no runtime needed. | Rust fit |
+| A missing required or `oneOf` dependency rejects `load()`. | Only that slice fails, and the failure cascades. | Plan §9 Q2 |
+| `oneOf` also orders slices (through `required.before`). | `oneOf` is a requirement only. | Plan §9 Q3 |
+| A failing `Load` rejects `load()`, and later slices don't load. | Only that slice fails. | Errors are data (plan §2 goal 5) |
+| A duplicate slice name overwrites the earlier slice. | The second slice fails. | Plan §1.5 |
+| `restrictCrumb` pushes a nested array, so it never matches. | `Jam::restrict` works as named. | Plan §1.5 |
+| `process.on("uncaughtException")` is registered on every `initialize()`. | There is no global hook. Panics go to `UNHANDLED_REJECTION`. | Plan §1.5 |
+| `sync()` | Dropped. | Plan §4.4 |
+| `devMode` and the logger | Not implemented. | Plan §9 Q5 (Phase 4) |
+| Module loading (paths, classes, `buildSlice`, `clone`, `cwd`) | Not applicable: slices are compiled in. | Plan §2 |
+| `incompatible` is typed but not enforced. | The same. | Phase 4 |
+| `condition`'s predicate is async and can throw. | It is a synchronous, infallible `FnMut(&T) -> bool`. | |
+| The README complex output lists module2's `Initialize` second. | module2's `Initialize` prints last. The 1.1.1 README order cannot come out of the sort, and upstream corrected its README in v2. | §5.6 |
+| The plan says `ready()` re-throws only if `UncaughtError` fails. | `ready()` always returns the error, as the jest tests require. | Jest parity |
+
+---
+
+## 13. Conformance tests
+
+Engine tests run under both tokio flavours through the `dual!` macro. Each
+ported file lists, at its top, the jest cases it skips or adapts and why.
+
+| File | Covers |
+| --- | --- |
+| `sandwich/tests/graph.rs` | `topo-graph.test.ts` |
+| `sandwich/tests/kitchen.rs` | `kitchen.test.ts`: requirements, sorting, normalisation |
+| `sandwich/tests/chains.rs` | `chains.test.ts` and `waterfall.test.ts`; `ignoreReturn` cases become signal cases |
+| `sandwich/tests/loaf.rs` | `loaf.test.ts`, the failure policy in §4.4, typed dependencies, reverse shutdown |
+| `sandwich/tests/async_semantics.rs` | Concurrency in `all` and `emit_all`, strict ordering in `execute`, re-entrancy, the recursion limit, panic routing, type mismatches, running with no runtime, changing chains from inside handlers, a stress test |
+| `sandwich/tests/complex_example.rs` | The complex example, line by line, both in-process and from the compiled example binary |
+| `slices/sw-notes/tests/notes.rs` | §11.2–11.3: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
+
+Run them with `cargo test` (engine and module slices) or `cargo test
+--workspace` (all crates).

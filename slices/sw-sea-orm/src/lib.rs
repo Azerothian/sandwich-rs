@@ -4,11 +4,12 @@
 //! During `INITIALIZE` it connects, runs the [`DB_SCHEMA`] waterfall (each
 //! contributing slice registers its entities on the [`SchemaBuilder`] and
 //! returns it), applies the schema, then fires [`DB_READY`]. Other slices get
-//! the connection with `loaf.get::<SeaOrmSlice>(NAME)?.db()`.
+//! the connection with `loaf.get::<SeaOrmSlice>()?.db()` (or
+//! [`SeaOrmSlice::from_loaf`]).
 
 use std::sync::{Arc, Mutex};
 
-use sandwich::{events, ChainOptions, Error, Event, Loaf, Registrar, Slice};
+use sandwich::{events, Error, Event, Loaf, Registrar, ResultExt, Signal, Slice};
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, SchemaBuilder};
 
 /// The slice name.
@@ -19,9 +20,8 @@ pub const NAME: &str = "sea-orm";
 /// not matter for correctness.
 pub const DB_SCHEMA: Event<SchemaBuilder> = Event::new("sea-orm:schema");
 
-/// Fired (with `ignore_return`) right after the schema is applied: seed data,
-/// warm caches.
-pub const DB_READY: Event<()> = Event::new("sea-orm:ready");
+/// Emitted right after the schema is applied: seed data, warm caches.
+pub const DB_READY: Signal = Signal::new("sea-orm:ready");
 
 // Plan §4.5 assumption: the builder can flow through an `Event`.
 const _: fn() = || {
@@ -72,9 +72,9 @@ impl SeaOrmSlice {
             .ok_or_else(|| Error::NotReady("the sea-orm connection".into()))
     }
 
-    /// Shorthand for `loaf.get::<SeaOrmSlice>(NAME)?.db()`.
+    /// Shorthand for `loaf.get::<SeaOrmSlice>()?.db()`.
     pub fn from_loaf(loaf: &Loaf) -> Result<DatabaseConnection, Error> {
-        loaf.get::<SeaOrmSlice>(NAME)
+        loaf.get::<SeaOrmSlice>()
             .ok_or_else(|| Error::missing(NAME))?
             .db()
     }
@@ -85,35 +85,29 @@ impl Slice for SeaOrmSlice {
         NAME
     }
 
-    fn allow(&self) -> Vec<&'static str> {
-        vec![DB_SCHEMA.name(), DB_READY.name()]
-    }
-
     fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
-        r.on(events::INITIALIZE, |s, loaf: Loaf, (), _| async move {
-            let db = Database::connect(s.opts.clone())
-                .await
-                .map_err(Error::handler)?;
-            let builder = loaf.execute(DB_SCHEMA, db.get_schema_builder(), ()).await?;
+        r.allow(DB_SCHEMA).allow(DB_READY);
+        r.on_signal(events::INITIALIZE, |s, cx| async move {
+            let db = Database::connect(s.opts.clone()).await.handler_err()?;
+            let builder = cx
+                .loaf
+                .execute(DB_SCHEMA, db.get_schema_builder(), ())
+                .await?;
             match s.schema {
-                SchemaMode::Apply => builder.apply(&db).await.map_err(Error::handler)?,
+                SchemaMode::Apply => builder.apply(&db).await.handler_err()?,
                 #[cfg(feature = "schema-sync")]
-                SchemaMode::Sync => builder.sync(&db).await.map_err(Error::handler)?,
+                SchemaMode::Sync => builder.sync(&db).await.handler_err()?,
                 SchemaMode::None => {}
             }
             *s.db.lock().unwrap_or_else(|e| e.into_inner()) = Some(db);
-            loaf.set_options(
-                DB_READY,
-                ChainOptions {
-                    ignore_return: true,
-                },
-            );
-            loaf.execute(DB_READY, (), ()).await
+            cx.loaf.emit(DB_READY, ()).await
         });
-        r.on(events::SHUTDOWN, |s, _loaf, (), _| async move {
+        // SHUTDOWN runs in reverse dependency order, so slices that depend on
+        // sea-orm have shut down (and can still use the db) before this runs.
+        r.on_signal(events::SHUTDOWN, |s, _cx| async move {
             let db = s.db.lock().unwrap_or_else(|e| e.into_inner()).take();
             if let Some(db) = db {
-                db.close().await.map_err(Error::handler)?;
+                db.close().await.handler_err()?;
             }
             Ok(())
         });

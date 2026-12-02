@@ -5,7 +5,7 @@
 //! cargo run -p sw-notes --example notes
 //! ```
 
-use sandwich::{Error, Jam, Loaf};
+use sandwich::{Error, Jam, ResultExt};
 use sea_orm::{ConnectOptions, EntityTrait};
 use sw_notes::{note, NotesSlice};
 use sw_sea_orm::SeaOrmSlice;
@@ -17,22 +17,18 @@ async fn main() -> Result<(), Error> {
     let mut opts = ConnectOptions::new("sqlite::memory:");
     opts.max_connections(1).sqlx_logging(false);
 
-    let loaf = Loaf::new(
-        Jam::new("notes-demo")
-            .slice(SeaOrmSlice::new(opts))
-            .slice(NotesSlice),
-    );
-    let report = loaf.start().await?;
+    let (loaf, report) = Jam::new("notes-demo")
+        .slice(SeaOrmSlice::new(opts))
+        .slice(NotesSlice)
+        .load()
+        .await?;
     for f in &report.failures {
         eprintln!("slice `{}` failed to load: {}", f.slice, f.error);
     }
+    loaf.start().await?;
 
     let db = SeaOrmSlice::from_loaf(&loaf)?;
-    for n in note::Entity::find()
-        .all(&db)
-        .await
-        .map_err(Error::handler)?
-    {
+    for n in note::Entity::find().all(&db).await.handler_err()? {
         println!("{} {} — {}", n.id, n.title, n.body);
     }
     loaf.shutdown().await
