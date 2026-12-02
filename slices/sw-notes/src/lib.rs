@@ -4,9 +4,9 @@
 
 use std::sync::Arc;
 
-use sandwich::{slice, Ctx, Error, Event, ResultExt};
+use sandwich::{slice, Error, Event, Loaf, ResultExt};
 use sea_orm::{ActiveModelTrait, SchemaBuilder, Set};
-use sw_sea_orm::{SeaOrmSlice, DB_READY, DB_SCHEMA};
+use sw_sea_orm::{Db, SeaOrmSlice, DB_READY, DB_SCHEMA};
 
 pub mod entity;
 pub use entity::note;
@@ -20,23 +20,23 @@ pub struct NotesSlice;
 impl NotesSlice {
     /// Contribute the `note` entity to the schema waterfall.
     #[on(DB_SCHEMA)]
-    async fn schema(self: Arc<Self>, _cx: Ctx, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
+    async fn schema(self: Arc<Self>, b: SchemaBuilder) -> Result<SchemaBuilder, Error> {
         Ok(b.register(note::Entity))
     }
 
     /// Seed one note, and let other slices see it through `NOTE_CREATED`.
+    /// `db: Db` is filled in by `sw-sea-orm`'s `FromCall` impl.
     #[on(DB_READY)]
-    async fn seed(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
-        let db = SeaOrmSlice::from_loaf(&cx.loaf)?;
+    async fn seed(self: Arc<Self>, db: Db, loaf: Loaf) -> Result<(), Error> {
         let n = note::ActiveModel {
             title: Set("hello".into()),
             body: Set("from a slice".into()),
             ..Default::default()
         }
-        .insert(&db)
+        .insert(&*db)
         .await
         .handler_err()?;
-        cx.loaf.execute(NOTE_CREATED, n, ()).await?;
+        loaf.execute(NOTE_CREATED, n, ()).await?;
         Ok(())
     }
 }

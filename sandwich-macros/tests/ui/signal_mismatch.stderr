@@ -1,0 +1,30 @@
+error[E0277]: this method can't handle a `Signal<Order>`
+  --> tests/ui/signal_mismatch.rs:14:14
+   |
+14 |     async fn placed(self: Arc<Self>, name: Arc<String>) -> Result<(), Error> {
+   |              ^^^^^^ its parameters or return type don't fit `Signal<Order>`
+   |
+   = help: the trait `SignalHandler<S, Order, _>` is not implemented for fn item `fn(Arc<S>, Arc<String>) -> impl Future<Output = Result<(), sandwich::Error>> {S::placed}`
+   = note: a `Signal<Order>` handler is `async fn(self: Arc<Self>, ..) -> Result<(), Error>`
+   = note: `..` is up to 8 of: `Ctx<Order>`, `Arc<Order>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<Order>`
+help: the trait `Handles<S, H, M>` is conditionally implemented for `Signal<A>`
+  --> $WORKSPACE/sandwich/src/handler.rs
+   |
+   | / impl<S, A, H, M> Handles<S, H, M> for Signal<A>
+   | | where
+   | |     S: Slice,
+   | |     A: Send + Sync + 'static,
+   | |     H: SignalHandler<S, A, M>,
+   | |________----------------------^
+   |          |
+   |          unsatisfied requirement introduced here: `fn(Arc<S>, Arc<String>) -> impl Future<Output = Result<(), sandwich::Error>> {S::placed}: SignalHandler<S, Order, _>`
+   = note: required for `Signal<Order>` to implement `Handles<S, fn(Arc<S>, Arc<String>) -> impl Future<Output = Result<(), sandwich::Error>> {S::placed}, _>`
+note: required by a bound in `Registrar::<S>::handle`
+  --> $WORKSPACE/sandwich/src/slice.rs
+   |
+   | impl<S: Slice> Registrar<S> {
+...
+   |     pub fn handle<K, H, M>(&mut self, key: K, handler: H) -> &mut Self
+   |     where
+   |         K: crate::handler::Handles<S, H, M>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Registrar::<S>::handle`

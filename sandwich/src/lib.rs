@@ -37,6 +37,7 @@ pub mod deps;
 mod error;
 mod event;
 pub mod graph;
+mod handler;
 mod loaf;
 mod slice;
 
@@ -44,6 +45,7 @@ pub use chains::BoxFuture;
 pub use deps::{Dependency, DependencyInfo, Rules};
 pub use error::{CycleError, Error, LoadError, ResultExt, Source};
 pub use event::{events, Event, Key, Signal};
+pub use handler::{Context, Dep, EventHandler, FromCall, Handles, SignalHandler};
 pub use loaf::{Jam, LoadReport, Loaf, SliceFailure, MAX_DEPTH};
 pub use slice::{Ctx, Registrar, Slice};
 

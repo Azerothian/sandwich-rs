@@ -8,12 +8,12 @@
 //! together:
 //!
 //! - **App-wide config** goes in the `Jam` with `Jam::context(AppConfig)`.
-//!   Any slice reads it with `cx.loaf.context::<AppConfig>()` (or
-//!   `try_context` to get an error for `?`).
+//!   A handler asks for it with a `config: Context<AppConfig>` parameter (or
+//!   calls `loaf.try_context::<AppConfig>()`).
 //! - **Per-slice config** is plain constructor injection: `Users::new(seed)`.
-//! - **Direct access:** `Greeter` gets the `Users` slice with
-//!   `cx.loaf.get::<Users>()` and calls its methods. It declares
-//!   `Dependency::slice::<Users>()`, so `Users` initialises first.
+//! - **Direct access:** `Greeter` asks for the `Users` slice with a
+//!   `users: Dep<Users>` parameter (or calls `loaf.get::<Users>()`) and uses
+//!   its methods. It declares `depends(Users)`, so `Users` initialises first.
 //! - **Event access:** `Users` owns the `USER_ADDED` signal. `Greeter` and
 //!   `Audit` react to it without `Users` knowing about them.
 //!
@@ -21,13 +21,13 @@
 //! so `Audit` reports before `Users` shuts down.
 //!
 //! The slices are written with the `#[slice]` macro (the `macros` feature):
-//! each `#[on(KEY)]` method is a handler, and `depends(..)` / `allow(..)`
-//! declare the rest. See `basic.rs` for the same thing written by hand.
+//! each `#[on(KEY)]` method is a handler whose parameters the engine fills
+//! in, and `depends(..)` / `allow(..)` declare the rest. See `basic.rs` for the same thing written by hand.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use sandwich::{events, slice, Ctx, Error, Jam, Loaf, Signal};
+use sandwich::{events, slice, Context, Dep, Error, Jam, Loaf, Signal};
 
 /// App-wide configuration, provided once by `main`.
 struct AppConfig {
@@ -77,9 +77,9 @@ impl Users {
         loaf.emit(USER_ADDED, name.to_string()).await
     }
 
+    /// `Context<AppConfig>` is filled in from `Jam::context`.
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
-        let config = cx.loaf.try_context::<AppConfig>()?;
+    async fn initialize(self: Arc<Self>, config: Context<AppConfig>) -> Result<(), Error> {
         self.limit.set(config.max_users).ok();
         self.users.lock().unwrap().extend(self.seed.iter().cloned());
         println!(
@@ -91,7 +91,7 @@ impl Users {
     }
 
     #[on(events::SHUTDOWN)]
-    async fn shutdown(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+    async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
         println!("[users] shutting down with {} users", self.list().len());
         Ok(())
     }
@@ -104,25 +104,30 @@ struct Greeter;
 /// `depends(Users)` is a typed dependency: Users initialises first.
 #[slice(name = "greeter", depends(Users))]
 impl Greeter {
+    /// Each parameter is filled in by the engine: the app config, the
+    /// `Users` slice (direct, typed access), and the engine itself.
     #[on(events::READY)]
-    async fn ready(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
-        let config = cx.loaf.try_context::<AppConfig>()?;
-        // direct, typed access to another slice
-        let users = cx.loaf.get::<Users>().ok_or(Error::missing("users"))?;
+    async fn ready(
+        self: Arc<Self>,
+        config: Context<AppConfig>,
+        users: Dep<Users>,
+        loaf: Loaf,
+    ) -> Result<(), Error> {
         for name in users.list() {
             println!("[greeter] {}, {name}!", config.greeting);
         }
         for name in ["dave", "eve"] {
-            if let Err(e) = users.add(&cx.loaf, name).await {
+            if let Err(e) = users.add(&loaf, name).await {
                 println!("[greeter] could not add {name}: {e}");
             }
         }
         Ok(())
     }
 
+    /// Just the signal's args.
     #[on(USER_ADDED)]
-    async fn welcome(self: Arc<Self>, cx: Ctx<String>) -> Result<(), Error> {
-        println!("[greeter] welcome, {}!", cx.args);
+    async fn welcome(self: Arc<Self>, name: Arc<String>) -> Result<(), Error> {
+        println!("[greeter] welcome, {name}!");
         Ok(())
     }
 }
@@ -136,15 +141,16 @@ struct Audit {
 
 #[slice(name = "audit", depends(Users))]
 impl Audit {
+    /// A handler can ignore the args entirely.
     #[on(USER_ADDED)]
-    async fn count(self: Arc<Self>, _cx: Ctx<String>) -> Result<(), Error> {
+    async fn count(self: Arc<Self>) -> Result<(), Error> {
         self.added.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
 
     /// Runs before Users' SHUTDOWN, because Audit depends on Users.
     #[on(events::SHUTDOWN)]
-    async fn shutdown(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+    async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
         println!(
             "[audit] saw {} new user(s)",
             self.added.load(Ordering::SeqCst)

@@ -1,0 +1,5 @@
+error: a handler parameter can't borrow: take `Arc<T>` (for the args) or an owned value, because handler futures must own their data
+  --> tests/ui/borrowed_param.rs:13:45
+   |
+13 |     async fn placed(self: Arc<Self>, order: &Order) -> Result<(), Error> {
+   |                                             ^

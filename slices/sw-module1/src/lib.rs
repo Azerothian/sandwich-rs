@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use sandwich::{events, slice, Ctx, Error, Event, Signal};
+use sandwich::{events, slice, Error, Event, Loaf, Signal};
 
 /// Emitted from module1's `INITIALIZE` handler.
 pub const NEW_INITIALIZE: Signal = Signal::new("module1:initialize");
@@ -41,14 +41,14 @@ impl Module1 {
     }
 
     #[on(events::INITIALIZE)]
-    async fn initialize(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
-        cx.loaf.emit(NEW_INITIALIZE, ()).await
+    async fn initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
+        loaf.emit(NEW_INITIALIZE, ()).await
     }
 
     #[on(NEW_INITIALIZE)]
-    async fn new_initialize(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
+    async fn new_initialize(self: Arc<Self>, loaf: Loaf) -> Result<(), Error> {
         (self.out)("[module1](NewEvents.Initialize) - start".into());
-        let result = cx.loaf.execute(RANDOM_FUNCTION, "start".into(), ()).await?;
+        let result = loaf.execute(RANDOM_FUNCTION, "start".into(), ()).await?;
         (self.out)(format!(
             "[module1](NewEvents.Initialize) - execute(NewEvents.RandomFunction) - result {result}"
         ));
@@ -56,7 +56,7 @@ impl Module1 {
     }
 
     #[on(RANDOM_FUNCTION)]
-    async fn random_function(self: Arc<Self>, _cx: Ctx, prev: String) -> Result<String, Error> {
+    async fn random_function(self: Arc<Self>, prev: String) -> Result<String, Error> {
         (self.out)(format!(
             "  [module1](NewEvents.RandomFunction) - prevResult {prev}"
         ));

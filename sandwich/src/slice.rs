@@ -65,7 +65,7 @@ where
 }
 
 impl<S: Slice> Registrar<S> {
-    fn add(&mut self, event: &'static str, h: Arc<dyn AnyHandler>) -> &mut Self {
+    pub(crate) fn add(&mut self, event: &'static str, h: Arc<dyn AnyHandler>) -> &mut Self {
         if self.handlers.iter().any(|(e, _)| *e == event) {
             self.errors.push(LoadError::DuplicateHandler {
                 slice: self.name.to_string(),
@@ -106,6 +106,27 @@ impl<S: Slice> Registrar<S> {
             f(slice.clone(), cx)
         });
         self.add(sig.name(), h)
+    }
+
+    /// Handle `key` with a function whose parameters the engine fills in:
+    /// the slice first, then any [`crate::FromCall`] types (`Ctx<A>`,
+    /// `Arc<A>`, `Loaf`, `Context<T>`, `Dep<S>`, …), and for an event the
+    /// previous value last. Works for both [`Event`]s and [`Signal`]s; the
+    /// compiler checks the signature against the key's type.
+    ///
+    /// ```ignore
+    /// r.handle(ORDER_PLACED, Self::placed);   // async fn placed(self: Arc<Self>, order: Arc<Order>)
+    /// r.handle(PRICE, Self::discount);        // async fn discount(self: Arc<Self>, price: u32) -> Result<u32, Error>
+    /// ```
+    ///
+    /// Untyped closures can't choose between the shapes; for those, use
+    /// [`Registrar::on`] and [`Registrar::on_signal`].
+    pub fn handle<K, H, M>(&mut self, key: K, handler: H) -> &mut Self
+    where
+        K: crate::handler::Handles<S, H, M>,
+    {
+        key.register_handler(self, handler);
+        self
     }
 
     /// Add a dependency rule. See [`Dependency`].

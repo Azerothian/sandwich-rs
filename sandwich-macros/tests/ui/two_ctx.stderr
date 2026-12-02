@@ -1,0 +1,5 @@
+error: a handler takes at most one `Ctx`
+  --> tests/ui/two_ctx.rs:10:47
+   |
+10 |     async fn init(self: Arc<Self>, a: Ctx, b: Ctx) -> Result<(), Error> {
+   |                                               ^^^

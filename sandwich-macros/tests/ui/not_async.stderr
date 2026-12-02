@@ -1,0 +1,5 @@
+error: a handler is an `async fn`
+  --> tests/ui/not_async.rs:10:5
+   |
+10 |     fn init(self: Arc<Self>) -> std::future::Ready<Result<(), Error>> {
+   |     ^^

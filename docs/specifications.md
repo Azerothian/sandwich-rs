@@ -136,6 +136,8 @@ impl<S: Slice> Registrar<S> {
         where F: Fn(Arc<S>, Ctx<A>, T) -> Fut, Fut: Future<Output = Result<T, Error>>;
     pub fn on_signal<A, F, Fut>(&mut self, sig: Signal<A>, f: F) -> &mut Self
         where F: Fn(Arc<S>, Ctx<A>) -> Fut, Fut: Future<Output = Result<(), Error>>;
+    pub fn handle<K, H, M>(&mut self, key: K, handler: H) -> &mut Self   // §3.5
+        where K: Handles<S, H, M>;
     pub fn depends(&mut self, dep: impl Into<Dependency>) -> &mut Self;  // §5
     pub fn allow(&mut self, key: impl Key) -> &mut Self;                 // §6, applies to all slices
     pub fn ignore(&mut self, key: impl Key) -> &mut Self;                // §6, this slice only
@@ -147,8 +149,10 @@ pub struct Ctx<A = ()> { pub loaf: Loaf, pub args: Arc<A> }
 (All closures and futures must also be `Send + Sync + 'static` and `Send +
 'static` respectively.)
 
-**Handler call contract:** `f(slice, cx, prev)` for an event, and
-`f(slice, cx)` for a signal.
+**Handler call contract for `on` / `on_signal`:** `f(slice, cx, prev)` for an
+event, and `f(slice, cx)` for a signal. These fixed shapes suit closures,
+whose parameter types Rust has to know up front. `handle` (§3.5) accepts
+functions with any parameters the engine can fill in.
 
 - `slice` is the slice's own `Arc<S>`, sandwich's `this` and last argument.
 - `cx.loaf` is a handle to the running `Loaf`.
@@ -212,18 +216,18 @@ object, whose handlers sit on the object itself.
 #[slice(name = "greeter", depends(Users), allow(GREET))]
 impl Greeter {
     #[on(events::READY)]
-    async fn ready(self: Arc<Self>, cx: Ctx) -> Result<(), Error> { .. }
+    async fn ready(self: Arc<Self>, users: Dep<Users>, config: Context<Config>) -> Result<(), Error> { .. }
 
     #[on(GREET)]
-    async fn greet(self: Arc<Self>, cx: Ctx, prev: String) -> Result<String, Error> { .. }
+    async fn greet(self: Arc<Self>, prev: String) -> Result<String, Error> { .. }
 }
 ```
 
 **What it generates.** The `impl` block is kept as written (minus the
 macro's own attributes), plus an `impl sandwich::Slice` whose `name` returns
 the `name` argument and whose `register` calls, in order: `r.depends(..)` for
-each dependency, `r.allow(..)`, `r.ignore(..)`, one `r.on(..)` or
-`r.on_signal(..)` per `#[on]`, and finally each `#[register]` method. That is
+each dependency, `r.allow(..)`, `r.ignore(..)`, one `r.handle(KEY,
+Self::method)` per `#[on]`, and finally each `#[register]` method. That is
 exactly the hand-written form, so the macro adds no runtime behaviour.
 
 **`#[slice(..)]` arguments**
@@ -237,9 +241,10 @@ exactly the hand-written form, so the macro adds no runtime behaviour.
 
 **Methods**
 
-- `#[on(KEY)]` registers the method. Its arguments pick the kind:
-  `(self: Arc<Self>, cx: Ctx<A>)` is a signal handler and
-  `(self: Arc<Self>, cx: Ctx<A>, prev: T)` an event handler. A method can
+- `#[on(KEY)]` registers the method with `Registrar::handle`, so its
+  parameters follow §3.5: `self: Arc<Self>`, then any parameters the engine
+  fills in, then, for an event, the previous value. Whether the method fits
+  the key is checked by the compiler against the key's type. A method can
   carry several `#[on]`s.
 - `#[register]` marks `fn x(self: &Arc<Self>, r: &mut Registrar<Self>)`. It
   runs at the end of the generated `register`, for anything the arguments
@@ -248,19 +253,84 @@ exactly the hand-written form, so the macro adds no runtime behaviour.
 - Generic `impl` blocks are supported; the generated `impl Slice` copies the
   generics and `where` clause.
 
-**Compile-time errors** (each pinned by a trybuild test): a missing `name`, an
-unknown argument, use on anything other than an inherent `impl` block, a
-handler whose receiver isn't `self: Arc<Self>` (`&self` can't work: handler
-futures must own their data), a handler with the wrong number of arguments,
-and the same key handled twice. Errors are reported next to the user's
-`impl` block, which is still compiled, so the macro's message is the one that
-shows. A key whose type doesn't match the method's signature is reported by
-the compiler at the method.
+**Compile-time errors.** The macro can't see a key's type (it runs before
+type checking), so checks happen in two layers, each pinned by trybuild
+tests:
+
+1. *Shape*, checked by the macro with its own messages:
+   - a missing `name`, an unknown argument, or use on anything other than an
+     inherent `impl` block;
+   - the same key handled twice;
+   - a handler whose receiver isn't `self: Arc<Self>` (`&self` can't work:
+     handler futures must own their data), or that isn't an `async fn`;
+   - a borrowed (`&T`) or `impl Trait` parameter;
+   - more than one `Ctx`, or the same parameter type twice.
+
+   These errors are reported next to the user's `impl` block, which is still
+   compiled, so the macro's message is the one that shows.
+2. *Types*, checked by the compiler with sandwich's wording
+   (`#[diagnostic::on_unimplemented]`), pointing at the method name:
+   "this method can't handle a `Signal<Order>`", followed by the shape a
+   handler for that key must have and the parameter types it may ask for.
 
 **Limits.** The generated code refers to the engine as `::sandwich`, so the
 crate must be a dependency under that name. A slice whose name is only known
 at runtime (like the tests' `TestSlice`) implements `Slice` by hand. Both
 kinds can be mixed in one `Jam`.
+
+### 3.5 Handler parameters
+
+A handler registered with `Registrar::handle` (and so every `#[on]` method)
+is a function `Fn(Arc<S>, P1, .., Pn[, prev]) -> impl Future`:
+
+- the first parameter is the slice, `Arc<S>`;
+- `P1..Pn` (up to 8) are parameters the engine fills in, each a type that
+  implements `FromCall<A>`, where `A` is the key's args type;
+- for an `Event<T, A>`, the last parameter is the previous value `T`, and
+  the handler returns `Result<T, Error>`. A `Signal<A>` handler has no
+  previous value and returns `Result<(), Error>`.
+
+**Parameters the engine can fill in**
+
+| Type | Value | Fails with |
+| --- | --- | --- |
+| `Ctx<A>` | `{ loaf, args }`, as in §3.2 | — |
+| `Arc<A>` | the call's args | — |
+| `Loaf` | a handle to the engine (one level deeper, §7.6) | — |
+| `Context<T>` | `loaf.try_context::<T>()` (§3.3); derefs to `T` | `Error::ContextMissing` |
+| `Dep<S>` | `loaf.get::<S>()`; derefs to `S` | `Error::SliceNotFound(type name)` |
+| any `T: FromCall<A>` | what `T::from_call(&loaf, &args)` returns | its own error |
+
+`Context<T>` and `Dep<S>` keep their inner `Arc` private (`as_arc()`,
+`into_arc()`), so `config.field` and `dep.0` reach the inner value.
+
+**Order of work per call.** Inside the handler's future, each parameter is
+filled in, left to right; the first failure becomes the call's error
+(attributed to the handler's event and slice, §8.3) and the function is not
+called. A panic while filling in a parameter is caught like a handler panic
+(§7.7). Parameters are filled in fresh for each call.
+
+**Custom parameters.** Implementing `FromCall<A>` for a type lets handlers ask
+for it. `sw-sea-orm`'s `Db`, for example, is filled in from
+`SeaOrmSlice::from_loaf`, so a handler can be
+`async fn seed(self: Arc<Self>, db: Db) -> Result<(), Error>`.
+
+**Type checking.** `handle` requires `K: Handles<S, H, M>`, which holds when
+`H` is a `SignalHandler` (for a `Signal`) or an `EventHandler` (for an
+`Event`) of the matching types. `M` is inferred and only tells the
+implementations apart. A mismatch is a compile error worded by sandwich:
+
+```
+error[E0277]: this method can't handle a `Signal<Order>`
+   |     async fn placed(self: Arc<Self>, name: Arc<String>) -> Result<(), Error> {
+   |              ^^^^^^ its parameters or return type don't fit `Signal<Order>`
+   = note: a `Signal<Order>` handler is `async fn(self: Arc<Self>, ..) -> Result<(), Error>`
+   = note: `..` is up to 8 of: `Ctx<Order>`, `Arc<Order>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<Order>`
+```
+
+**Closures.** `handle` works with function items and with closures whose
+parameter types are written out. An untyped closure (`|me, cx| ..`) can't
+choose between the shapes; use `on` / `on_signal` for those.
 
 ---
 
@@ -691,6 +761,7 @@ pub use {Event, Signal, Key, events, Slice, Registrar, Ctx, Dependency, Dependen
          ResultExt, Source, BoxFuture, MAX_DEPTH};
 pub mod deps;   // normalise, check_required, check_normalised, sort_by_dependency_info, Normalised
 pub mod graph;  // TopologicalGraph, GraphError, AdjacencyError
+pub use {FromCall, Context, Dep, Handles, SignalHandler, EventHandler};  // §3.5
 #[cfg(feature = "macros")]
 pub use sandwich_macros::slice;  // §3.4
 
@@ -825,6 +896,7 @@ This slice is named `sea-orm` and uses SeaORM 2.0.4. It is not in
 | `SHUTDOWN` handler | Takes the stored connection and closes it. Because `SHUTDOWN` runs in reverse order, slices that depend on `sea-orm` have already shut down and could still use the database. Handles cloned earlier now see a closed pool. |
 | `db()` | Returns an owned `DatabaseConnection`, or `Err(NotReady)` before connect and after shutdown. |
 | `SeaOrmSlice::from_loaf(&loaf)` | `loaf.get::<SeaOrmSlice>()?.db()`. |
+| `Db` | A handler parameter (§3.5) holding the connection: `async fn h(self: Arc<Self>, db: Db)`. Derefs to `DatabaseConnection`; fails like `from_loaf`. |
 
 Facts confirmed by tests:
 
@@ -844,6 +916,8 @@ This slice is named `notes`. It declares
 - On `DB_SCHEMA` it registers `note::Entity` (`id`, `title`, `body`).
 - On `DB_READY` it inserts the note `hello` / `from a slice` and executes
   `NOTE_CREATED` with the inserted model, so other slices can observe it.
+  The handler takes `db: Db, loaf: Loaf`, so it never looks the connection
+  up itself.
 
 `cargo run -p sw-notes --example notes` prints `1 hello — from a slice`.
 
@@ -895,8 +969,9 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/app_example.rs` | The `app` example's output, line by line (§11.2) |
 | `sandwich/tests/context.rs` | App context (§3.3): reading it from `LOAD` and lifecycle handlers, missing values, replacement, shared `Arc`s; cross-slice `get` / `get_named`, including from `LOAD` and for failed slices |
 | `sandwich/tests/properties.rs` | Randomized, seeded invariants: the raw sort over 500 random DAGs and 500 random cycles; 150 random slice graphs per runtime flavour, checking load/failure partitioning, the cascade, crumb membership and order, reverse `SHUTDOWN`, that the lifecycle follows the crumbs, and that loading is deterministic |
-| `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |
-| `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4 |
+| `sandwich/tests/handlers.rs` | Handler parameters (§3.5) through `Registrar::handle`: every built-in parameter, a custom `FromCall`, typed closures, 8 parameters, a missing context or slice, a failing or panicking parameter, mixing `handle` with `on` |
+| `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every parameter shape, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |
+| `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4, including the compiler's key/handler mismatch messages |
 | `sandwich/tests/stability.rs` | Auto traits and `Send` futures, cancellation (dropped `execute` and `all` futures clean up), concurrent `push` / `lock` / `clear` / `execute` without deadlock, a 2,000-handler chain, nesting just under `MAX_DEPTH`, nested error attribution, early stop in `condition`, `emit_all` error order, panics in `LOAD` and in handlers, repeated lifecycles |
 | `slices/sw-notes/tests/notes.rs` | §11.3–11.4: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
 

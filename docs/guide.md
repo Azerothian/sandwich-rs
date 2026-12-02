@@ -9,7 +9,7 @@ exact rules behind each feature, follow the links to the
 1. [What you are building](#1-what-you-are-building)
 2. [Setup](#2-setup)
 3. [Your first app](#3-your-first-app)
-4. [Writing slices](#4-writing-slices)
+4. [Writing slices](#4-writing-slices) (including [handler parameters](#43-handler-parameters))
 5. [Events and signals](#5-events-and-signals)
 6. [The lifecycle](#6-the-lifecycle)
 7. [Dependencies and ordering](#7-dependencies-and-ordering)
@@ -87,20 +87,20 @@ form.
 
 ```rust
 use std::sync::Arc;
-use sandwich::{events, slice, Ctx, Error, Jam};
+use sandwich::{events, slice, Error, Jam};
 
 pub struct Hello;
 
 #[slice(name = "hello")]
 impl Hello {
     #[on(events::INITIALIZE)]
-    async fn init(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+    async fn init(self: Arc<Self>) -> Result<(), Error> {
         println!("hello from a slice");
         Ok(())
     }
 
     #[on(events::SHUTDOWN)]
-    async fn shutdown(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+    async fn shutdown(self: Arc<Self>) -> Result<(), Error> {
         println!("goodbye");
         Ok(())
     }
@@ -154,16 +154,22 @@ methods with `#[on(KEY)]`:
 ```rust
 #[slice(name = "pricing", allow(PRICE, ORDER_PLACED, TAXED))]
 impl Pricing {
-    // (self, cx, prev) -> next: a waterfall event handler
+    // an event handler: the previous value last, returns the next one
     #[on(PRICE)]
-    async fn base(self: Arc<Self>, _cx: Ctx, price: u32) -> Result<u32, Error> {
+    async fn base(self: Arc<Self>, price: u32) -> Result<u32, Error> {
         Ok(price + 100)
     }
 
-    // (self, cx): a signal handler
+    // an event handler that also asks for the call's args
+    #[on(TAXED)]
+    async fn tax(self: Arc<Self>, region: Arc<Region>, price: u32) -> Result<u32, Error> {
+        Ok(price + price * region.rate_percent / 100)
+    }
+
+    // a signal handler: just the signal's args
     #[on(ORDER_PLACED)]
-    async fn log_order(self: Arc<Self>, cx: Ctx<Order>) -> Result<(), Error> {
-        println!("order {} for {}", cx.args.id, cx.args.total);
+    async fn log_order(self: Arc<Self>, order: Arc<Order>) -> Result<(), Error> {
+        println!("order {} for {}", order.id, order.total);
         Ok(())
     }
 }
@@ -171,13 +177,15 @@ impl Pricing {
 
 Rules for handler methods:
 
-- The receiver is **`self: Arc<Self>`**, not `&self`. Handler futures must
-  own their data, and an `Arc` clone is cheap.
-- **Two arguments after `self`** (`cx, prev`) make an event handler; **one**
-  (`cx`) makes a signal handler.
-- `cx: Ctx<A>` gives you `cx.loaf`, a handle to the engine, and `cx.args`,
-  the call's shared arguments as an `Arc<A>`.
-- Return `Result<_, sandwich::Error>`.
+- It is an **`async fn`** whose receiver is **`self: Arc<Self>`**, not
+  `&self`. Handler futures must own their data, and an `Arc` clone is cheap.
+- After `self` come **whatever parameters you need**, filled in by the engine
+  ([§4.3](#43-handler-parameters)). For an **event**, the previous value comes
+  last.
+- It returns `Result<(), Error>` for a signal and `Result<T, Error>` for an
+  `Event<T, ..>`.
+- The compiler checks the method against the key's type; a mismatch says
+  "this method can't handle a `Signal<Order>`" and lists what fits.
 - Other methods and constructors in the same block are left alone.
 
 `#[slice(..)]` arguments:
@@ -219,9 +227,65 @@ impl Slice for DiscountsByHand {
 }
 ```
 
-`Registrar` has `on` (events), `on_signal` (signals), `depends`, `allow` and
-`ignore`. Closures and `Self::method` paths both work as handlers. Both styles
-can be mixed in one app.
+`Registrar` has `on` (events) and `on_signal` (signals) for closures with the
+fixed shapes `|me, cx, prev|` and `|me, cx|`, plus `handle(KEY, f)` for
+functions with any parameters from [§4.3](#43-handler-parameters)
+(`r.handle(PRICE, Self::discount)`), and `depends`, `allow` and `ignore`. Both
+styles can be mixed in one app.
+
+### 4.3 Handler parameters
+
+A handler asks for what it needs by parameter type, and the engine fills each
+one in for every call:
+
+| Parameter | What you get | If it can't be filled in |
+| --- | --- | --- |
+| `Arc<A>` | the call's args (an `Order`, a `Region`, …) | — |
+| `Ctx<A>` | `cx.loaf` and `cx.args` together | — |
+| `Loaf` | the engine, to run other events | — |
+| `Context<T>` | an app value from `Jam::context` ([§9.1](#91-config-from-main)); use it like a `&T` | the call fails with `ContextMissing` |
+| `Dep<S>` | another slice ([§9.2](#92-calling-another-slice-directly)); use it like a `&S` | the call fails with `SliceNotFound` |
+| your own type | anything that implements `FromCall` | your error |
+
+Up to 8 of these, in any order. Then, for an event, the previous value:
+
+```rust
+#[on(events::READY)]
+async fn ready(
+    self: Arc<Self>,
+    config: Context<AppConfig>,
+    inventory: Dep<Inventory>,
+    loaf: Loaf,
+) -> Result<(), Error> {
+    inventory.take(2)?;
+    loaf.emit(SOLD, 2).await?;
+    println!("sold 2, prices in {}", config.currency);
+    Ok(())
+}
+```
+
+If a parameter can't be filled in, the handler isn't called, and the call
+fails with that error, attributed to your slice.
+
+**Your own parameter types.** Implement `FromCall` to have the engine build
+a value from the `Loaf` (and the call's args, if you need them):
+
+```rust
+use sandwich::{Error, FromCall, Loaf};
+
+pub struct Currency(String);
+
+impl<A: Send + Sync + 'static> FromCall<A> for Currency {
+    fn from_call(loaf: &Loaf, _args: &Arc<A>) -> Result<Self, Error> {
+        Ok(Currency(loaf.try_context::<AppConfig>()?.currency.clone()))
+    }
+}
+
+// now any handler can take `currency: Currency`
+```
+
+`sw-sea-orm` does this with `Db`, so database slices can write
+`async fn seed(self: Arc<Self>, db: Db) -> Result<(), Error>`.
 
 ---
 
@@ -249,11 +313,12 @@ Names must be unique across the app. Prefixing them with the crate
 | | `Event<T, A>` | `Signal<A>` |
 | --- | --- | --- |
 | Use when | handlers build up or transform a value | handlers react to something |
-| Handler | `(self, cx: Ctx<A>, prev: T) -> Result<T, Error>` | `(self, cx: Ctx<A>) -> Result<(), Error>` |
+| Handler | `(self, .., prev: T) -> Result<T, Error>` | `(self, ..) -> Result<(), Error>` |
 | Run with | `execute`, `condition`, `all` | `emit`, `emit_all` |
 
-Running them from anywhere you have a `Loaf` (in `main`, or `cx.loaf` in a
-handler):
+`..` is any parameters from [§4.3](#43-handler-parameters); `Arc<A>` gets the
+args. Running them from anywhere you have a `Loaf` (in `main`, or a `loaf:
+Loaf` parameter in a handler):
 
 ```rust
 // waterfall: pricing adds 100, then discounts takes 10%
@@ -274,7 +339,7 @@ loaf.emit_all(ORDER_PLACED, order).await?;                      // concurrently
 ```
 
 If no slice handles an event, `execute` returns the start value and `emit`
-returns `Ok(())`. A handler may call `cx.loaf.execute(..)` itself, up to 64
+returns `Ok(())`. A handler may call `loaf.execute(..)` itself, up to 64
 levels deep. See [spec §7](specifications.md#7-chain-execution).
 
 ---
@@ -391,11 +456,13 @@ let (loaf, _) = Jam::new("store")
     .await?;
 ```
 
-Read it in any handler:
+Ask for it as a handler parameter, or read it from a `Loaf`:
 
 ```rust
-let config = cx.loaf.try_context::<AppConfig>()?;   // Arc<AppConfig>, or Err(ContextMissing)
-let maybe = cx.loaf.context::<AppConfig>();          // Option<Arc<AppConfig>>
+async fn ready(self: Arc<Self>, config: Context<AppConfig>) -> Result<(), Error> { /* config.currency */ }
+
+let config = loaf.try_context::<AppConfig>()?;   // Arc<AppConfig>, or Err(ContextMissing)
+let maybe = loaf.context::<AppConfig>();          // Option<Arc<AppConfig>>
 ```
 
 Context is read-only and available from the first `LOAD` handler on. For
@@ -408,22 +475,26 @@ Config that only one slice needs is simpler as a constructor argument:
 
 ### 9.2 Calling another slice directly
 
-`cx.loaf.get::<T>()` returns the loaded slice of type `T`, and you call its
-methods:
+Ask for the other slice as a `Dep<T>` parameter, and call its methods:
 
 ```rust
 #[slice(name = "checkout", depends(Inventory))]
 impl Checkout {
     #[on(events::READY)]
-    async fn ready(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
-        let config = cx.loaf.try_context::<AppConfig>()?;
-        let inventory = cx.loaf.get::<Inventory>().ok_or(Error::missing("inventory"))?;
+    async fn ready(
+        self: Arc<Self>,
+        config: Context<AppConfig>,
+        inventory: Dep<Inventory>,
+    ) -> Result<(), Error> {
         inventory.take(2)?;
         println!("sold 2, prices in {}", config.currency);
         Ok(())
     }
 }
 ```
+
+Outside a handler parameter list, `loaf.get::<Inventory>()` returns the same
+slice as an `Option<Arc<Inventory>>`.
 
 Declare the dependency too (`depends(Inventory)`), so `Inventory` is
 initialised first and shut down last. `main` can use `loaf.get::<T>()` the
@@ -438,11 +509,11 @@ emits it. Any slice that knows the key can handle it:
 ```rust
 // in the inventory crate
 pub const STOCK_LOW: Signal<String> = Signal::new("inventory:stock-low");
-// … somewhere in Inventory:  cx.loaf.emit(STOCK_LOW, item).await?;
+// … somewhere in Inventory:  loaf.emit(STOCK_LOW, item).await?;
 
 // in any other crate
 #[on(STOCK_LOW)]
-async fn reorder(self: Arc<Self>, cx: Ctx<String>) -> Result<(), Error> { /* ... */ Ok(()) }
+async fn reorder(self: Arc<Self>, item: Arc<String>) -> Result<(), Error> { /* ... */ Ok(()) }
 ```
 
 Use direct calls for queries and commands with one obvious receiver, and
@@ -475,7 +546,7 @@ need out of the lock, or scope the guard in a block that ends before the
     let mut users = self.users.lock().unwrap();
     users.push(name.clone());
 }                                   // guard dropped here
-cx.loaf.emit(USER_ADDED, name).await?;
+loaf.emit(USER_ADDED, name).await?;
 ```
 
 Holding it would make the future non-`Send`, which the compiler rejects, and
@@ -514,8 +585,8 @@ that already started aren't stopped for you, but you still hold the `Loaf`:
 #[slice(name = "reporter")]
 impl Reporter {
     #[on(events::UNCAUGHT_ERROR)]
-    async fn report(self: Arc<Self>, cx: Ctx<Error>) -> Result<(), Error> {
-        eprintln!("startup failed: {}", cx.args);
+    async fn report(self: Arc<Self>, error: Arc<Error>) -> Result<(), Error> {
+        eprintln!("startup failed: {error}");
         Ok(())
     }
 }
@@ -650,9 +721,13 @@ because sqlx does its I/O on it.
 | A slice is missing at runtime | It is in `report.failures`: a missing dependency, a duplicate name, or a failing `LOAD` handler. |
 | `load()` returns `Err(Cycle)` | Two slices depend on each other, possibly through one event's rules. The error lists the slices involved. |
 | `EventTypeMismatch` | Two `Event`/`Signal` constants share a name with different types. Define each event once and import it. |
-| `ContextMissing` | `try_context::<T>()` but `main` never called `.context(T)` on the `Jam`. |
+| `ContextMissing` | A `Context<T>` parameter or `try_context::<T>()`, but `main` never called `.context(T)` on the `Jam`. |
+| `SliceNotFound` from a `Dep<S>` parameter | No slice of type `S` loaded: it isn't in the `Jam`, or it is in `report.failures`. |
 | `RecursionLimit` | Handlers call `execute` / `emit` on each other in a loop deeper than 64 levels. |
 | "future cannot be sent between threads safely" | A handler holds a `Mutex` guard (or another non-`Send` value) across an `.await` ([§10](#10-slice-state)). |
 | `#[slice]` says "a handler takes `self: Arc<Self>`" | Change `&self` to `self: Arc<Self>`. |
+| "this method can't handle a `Signal<..>`" / "an `Event<..>`" | The handler's parameters or return type don't fit the key. A signal handler returns `Result<(), Error>`; an event handler takes the previous value **last** and returns `Result<T, Error>`; every other parameter must be one of [§4.3](#43-handler-parameters). |
+| "a handler parameter can't borrow" | Take `Arc<Order>` instead of `&Order`. |
+| An untyped closure with `r.handle` won't compile | Write the parameter types out, or use `r.on` / `r.on_signal` with the fixed `|me, cx, prev|` / `|me, cx|` shapes. |
 | `cannot find attribute slice` | Enable the `macros` feature on the `sandwich` dependency. |
 | Wrong order in a chain | Add or fix `depends(..)`. Without rules, slices keep their `Jam` order. `loaf.crumb(EVENT)` shows the order. |

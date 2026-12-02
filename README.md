@@ -37,11 +37,14 @@ sandwich = { path = "../../sandwich", features = ["macros"] }
 ```
 
 With the `macros` feature, a slice is an `impl` block. Each `#[on(KEY)]`
-method is a handler, and the `#[slice(..)]` arguments declare the rest:
+method is a handler, and the `#[slice(..)]` arguments declare the rest.
+Handlers ask for what they need by parameter type (`Arc<Args>`, `Loaf`,
+`Context<Config>`, `Dep<OtherSlice>`, …), and the compiler checks each method
+against its key:
 
 ```rust
 use std::sync::Arc;
-use sandwich::{events, slice, Ctx, Error, Event};
+use sandwich::{events, slice, Dep, Error, Event, Loaf, Slice};
 
 /// A waterfall: each handler gets the previous handler's String.
 /// The crate that defines an event owns its value type.
@@ -55,17 +58,18 @@ pub struct MySlice;
     allow(GREET),          // crumbs are deny-by-default; this allows GREET for every slice
 )]
 impl MySlice {
-    /// `(self, cx)`: a signal handler. Lifecycle events are signals.
+    /// A signal handler. Its parameters are filled in by the engine:
+    /// here the engine itself and another slice.
     #[on(events::INITIALIZE)]
-    async fn init(self: Arc<Self>, cx: Ctx) -> Result<(), Error> {
-        let s = cx.loaf.execute(GREET, "hi".to_string(), ()).await?;
-        println!("{s}");
+    async fn init(self: Arc<Self>, loaf: Loaf, other: Dep<OtherSlice>) -> Result<(), Error> {
+        let s = loaf.execute(GREET, "hi".to_string(), ()).await?;
+        println!("{s} ({})", other.name());
         Ok(())
     }
 
-    /// `(self, cx, prev)`: an event handler that returns the next value.
+    /// An event handler: the previous value last, returns the next one.
     #[on(GREET)]
-    async fn greet(self: Arc<Self>, _cx: Ctx, prev: String) -> Result<String, Error> {
+    async fn greet(self: Arc<Self>, prev: String) -> Result<String, Error> {
         Ok(format!("{prev} from my-slice"))
     }
 }
@@ -92,13 +96,14 @@ loaf.start().await?;      // initialize + ready
 loaf.shutdown().await?;   // in reverse dependency order
 ```
 
-Handlers get owned `Arc<Self>` and a `Ctx { loaf, args }`, so their futures
+Handlers own their parameters (`Arc<Self>`, `Arc<Args>`, …), so their futures
 are `'static + Send`. Keep slice state behind the slice's own `Mutex` or
-atomics. To reach another slice, use `cx.loaf.get::<OtherSlice>()`. For
-app-wide config, provide it on the `Jam` with `.context(AppConfig { .. })` and
-read it in any handler with `cx.loaf.try_context::<AppConfig>()?`. The `app`
-example shows both. Wrap foreign
-errors with `.handler_err()?` (`sandwich::ResultExt`).
+atomics. To reach another slice, take a `Dep<OtherSlice>` parameter (or call
+`loaf.get::<OtherSlice>()`). For app-wide config, provide it on the `Jam` with
+`.context(AppConfig { .. })` and take a `Context<AppConfig>` parameter. The
+`app` example shows both, and the [guide](docs/guide.md) covers every
+parameter type. Wrap foreign errors with `.handler_err()?`
+(`sandwich::ResultExt`).
 
 ## Running the examples
 

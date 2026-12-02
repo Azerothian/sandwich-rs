@@ -1,0 +1,31 @@
+error[E0277]: this method can't handle an `Event<u32, ()>`
+  --> tests/ui/event_mismatch.rs:13:14
+   |
+13 |     async fn price(self: Arc<Self>, prev: u32) -> Result<String, Error> {
+   |              ^^^^^ its parameters or return type don't fit `Event<u32, ()>`
+   |
+   = help: the trait `EventHandler<S, u32, (), _>` is not implemented for fn item `fn(Arc<S>, u32) -> impl Future<Output = Result<String, sandwich::Error>> {S::price}`
+   = note: an `Event<u32, ()>` handler is `async fn(self: Arc<Self>, .., prev: u32) -> Result<u32, Error>`
+   = note: `..` is up to 8 of: `Ctx<()>`, `Arc<()>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<()>`
+help: the trait `Handles<S, H, M>` is conditionally implemented for `Event<T, A>`
+  --> $WORKSPACE/sandwich/src/handler.rs
+   |
+   | / impl<S, T, A, H, M> Handles<S, H, M> for Event<T, A>
+   | | where
+   | |     S: Slice,
+   | |     T: Send + 'static,
+   | |     A: Send + Sync + 'static,
+   | |     H: EventHandler<S, T, A, M>,
+   | |________------------------------^
+   |          |
+   |          unsatisfied requirement introduced here: `fn(Arc<S>, u32) -> impl Future<Output = Result<String, sandwich::Error>> {S::price}: EventHandler<S, u32, (), _>`
+   = note: required for `Event<u32>` to implement `Handles<S, fn(Arc<S>, u32) -> impl Future<Output = Result<String, sandwich::Error>> {S::price}, _>`
+note: required by a bound in `Registrar::<S>::handle`
+  --> $WORKSPACE/sandwich/src/slice.rs
+   |
+   | impl<S: Slice> Registrar<S> {
+...
+   |     pub fn handle<K, H, M>(&mut self, key: K, handler: H) -> &mut Self
+   |     where
+   |         K: crate::handler::Handles<S, H, M>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Registrar::<S>::handle`

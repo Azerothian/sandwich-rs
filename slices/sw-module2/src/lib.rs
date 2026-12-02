@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use sandwich::{slice, Ctx, Error};
+use sandwich::{slice, Error};
 use sw_module1::{stdout, Output, NEW_INITIALIZE, RANDOM_FUNCTION};
 
 pub struct Module2 {
@@ -34,13 +34,13 @@ impl Module2 {
     }
 
     #[on(NEW_INITIALIZE)]
-    async fn new_initialize(self: Arc<Self>, _cx: Ctx) -> Result<(), Error> {
+    async fn new_initialize(self: Arc<Self>) -> Result<(), Error> {
         (self.out)("[module2](NewEvents.Initialize)".into());
         Ok(())
     }
 
     #[on(RANDOM_FUNCTION)]
-    async fn random_function(self: Arc<Self>, _cx: Ctx, prev: String) -> Result<String, Error> {
+    async fn random_function(self: Arc<Self>, prev: String) -> Result<String, Error> {
         (self.out)(format!(
             "  [module2](NewEvents.RandomFunction) - prevResult {prev}"
         ));

@@ -7,17 +7,17 @@
 //!
 //! ```ignore
 //! use std::sync::Arc;
-//! use sandwich::{events, slice, Ctx, Error};
+//! use sandwich::{events, slice, Dep, Error};
 //!
 //! pub struct Greeter;
 //!
 //! #[slice(name = "greeter", depends(Users), allow(GREET))]
 //! impl Greeter {
-//!     #[on(events::READY)]                       // (self, cx): a signal
-//!     async fn ready(self: Arc<Self>, cx: Ctx) -> Result<(), Error> { Ok(()) }
+//!     #[on(events::READY)]                       // a signal: inject what you need
+//!     async fn ready(self: Arc<Self>, users: Dep<Users>) -> Result<(), Error> { Ok(()) }
 //!
-//!     #[on(GREET)]                               // (self, cx, prev): an event
-//!     async fn greet(self: Arc<Self>, _cx: Ctx, prev: String) -> Result<String, Error> {
+//!     #[on(GREET)]                               // an event: the previous value last
+//!     async fn greet(self: Arc<Self>, prev: String) -> Result<String, Error> {
 //!         Ok(format!("{prev}!"))
 //!     }
 //! }
@@ -36,10 +36,12 @@
 //!
 //! # Methods
 //!
-//! - `#[on(KEY)]` registers the method as a handler. Two non-`self`
-//!   arguments, `(cx, prev)`, make it an event handler (`Registrar::on`);
-//!   one, `(cx)`, a signal handler (`Registrar::on_signal`). The receiver
-//!   must be `self: Arc<Self>`. A method may carry several `#[on]`s.
+//! - `#[on(KEY)]` registers the method with `Registrar::handle`. It is an
+//!   `async fn` taking `self: Arc<Self>`, then any parameters the engine
+//!   fills in (`Ctx<A>`, `Arc<A>`, `Loaf`, `Context<T>`, `Dep<S>`, or your
+//!   own `FromCall` types), and for an event the previous value last. The
+//!   compiler checks the signature against the key's type. A method may
+//!   carry several `#[on]`s.
 //! - `#[register]` marks `fn x(self: &Arc<Self>, r: &mut Registrar<Self>)`,
 //!   called at the end of the generated `register` for anything the
 //!   arguments can't express.
@@ -154,33 +156,89 @@ fn is_arc(ty: &Type) -> bool {
     matches!(ty, Type::Path(p) if p.path.segments.last().is_some_and(|s| s.ident == "Arc"))
 }
 
-/// `true` for an event handler, `false` for a signal handler.
-fn handler_kind(sig: &Signature) -> syn::Result<bool> {
+/// Check a handler's shape. Whether its types fit the key is left to the
+/// compiler (`Registrar::handle` carries the diagnostics for that), because a
+/// macro can't see the key's type.
+fn check_handler(sig: &Signature) -> syn::Result<()> {
+    let mut errors: Option<Error> = None;
     match sig.inputs.first() {
         Some(FnArg::Receiver(r)) if matches!(&r.kind, ReceiverKind::Typed(_, ty) if is_arc(ty)) => {
         }
-        Some(FnArg::Receiver(r)) => {
-            return Err(Error::new(
+        Some(FnArg::Receiver(r)) => push_err(
+            &mut errors,
+            Error::new(
                 r.span(),
                 "a handler takes `self: Arc<Self>`, not `&self` or `self`: \
                  the engine needs futures that own their data",
-            ))
-        }
-        _ => {
-            return Err(Error::new(
+            ),
+        ),
+        _ => push_err(
+            &mut errors,
+            Error::new(
                 sig.ident.span(),
                 "a handler takes `self: Arc<Self>` as its first argument",
-            ))
-        }
+            ),
+        ),
     }
-    match sig.inputs.len() {
-        2 => Ok(false),
-        3 => Ok(true),
-        _ => Err(Error::new(
-            sig.inputs.span(),
-            "a handler takes `(self: Arc<Self>, cx: Ctx<A>)` for a signal \
-             or `(self: Arc<Self>, cx: Ctx<A>, prev: T)` for an event",
-        )),
+    if sig.asyncness.is_none() {
+        push_err(
+            &mut errors,
+            Error::new(sig.fn_token.span(), "a handler is an `async fn`"),
+        );
+    }
+    let mut seen: Vec<String> = Vec::new();
+    let mut ctx_seen = false;
+    for arg in sig.inputs.iter().skip(1) {
+        let FnArg::Typed(pt) = arg else { continue };
+        match &*pt.ty {
+            Type::Reference(r) => {
+                push_err(
+                    &mut errors,
+                    Error::new(
+                        r.span(),
+                        "a handler parameter can't borrow: take `Arc<T>` (for the args) \
+                         or an owned value, because handler futures must own their data",
+                    ),
+                );
+                continue;
+            }
+            Type::ImplTrait(t) => {
+                push_err(
+                    &mut errors,
+                    Error::new(t.span(), "a handler parameter can't be `impl Trait`"),
+                );
+                continue;
+            }
+            _ => {}
+        }
+        let is_ctx = matches!(&*pt.ty, Type::Path(p)
+            if p.path.segments.last().is_some_and(|s| s.ident == "Ctx"));
+        if is_ctx {
+            if ctx_seen {
+                push_err(
+                    &mut errors,
+                    Error::new(pt.ty.span(), "a handler takes at most one `Ctx`"),
+                );
+                continue;
+            }
+            ctx_seen = true;
+        }
+        let text = pt.ty.to_token_stream().to_string().replace(' ', "");
+        if seen.contains(&text) {
+            push_err(
+                &mut errors,
+                Error::new(
+                    pt.ty.span(),
+                    format!("`{text}` is already a parameter of this handler"),
+                ),
+            );
+            continue;
+        }
+        seen.push(text);
+    }
+    match errors {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
 }
 
@@ -251,13 +309,10 @@ fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> 
         if ons.is_empty() {
             continue;
         }
-        let kind = match handler_kind(&f.sig) {
-            Ok(k) => k,
-            Err(e) => {
-                push_err(&mut errors, e);
-                continue;
-            }
-        };
+        if let Err(e) = check_handler(&f.sig) {
+            push_err(&mut errors, e);
+            continue;
+        }
         let ident = &f.sig.ident;
         for attr in ons {
             let key: Expr = match attr.parse_args() {
@@ -275,11 +330,11 @@ fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> 
                 continue;
             }
             seen.push((text, key.span()));
-            handlers.push(if kind {
-                quote_spanned!(ident.span()=> r.on(#key, Self::#ident);)
-            } else {
-                quote_spanned!(ident.span()=> r.on_signal(#key, Self::#ident);)
-            });
+            // `key` is spanned at the method, so a type mismatch is reported there
+            handlers.push(quote_spanned!(ident.span()=> {
+                let key = #key;
+                r.handle(key, Self::#ident);
+            }));
         }
     }
     if let Some(e) = errors {

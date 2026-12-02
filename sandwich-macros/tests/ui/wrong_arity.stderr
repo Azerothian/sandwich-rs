@@ -1,5 +1,0 @@
-error: a handler takes `(self: Arc<Self>, cx: Ctx<A>)` for a signal or `(self: Arc<Self>, cx: Ctx<A>, prev: T)` for an event
-  --> tests/ui/wrong_arity.rs:10:19
-   |
-10 |     async fn init(self: Arc<Self>) -> Result<(), Error> {
-   |                   ^^^^

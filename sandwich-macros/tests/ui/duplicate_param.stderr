@@ -1,0 +1,5 @@
+error: `sandwich::Loaf` is already a parameter of this handler
+  --> tests/ui/duplicate_param.rs:10:58
+   |
+10 |     async fn init(self: Arc<Self>, a: sandwich::Loaf, b: sandwich::Loaf) -> Result<(), Error> {
+   |                                                          ^^^^^^^^

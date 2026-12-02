@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sandwich::{
-    events, slice, Ctx, Dependency, Error, Event, Jam, LoadError, Registrar, Signal, Slice,
+    events, slice, Context, Ctx, Dep, Dependency, Error, Event, FromCall, Jam, LoadError, Loaf,
+    Registrar, Signal, Slice,
 };
 
 /// Run each test under both tokio flavours.
@@ -253,6 +254,40 @@ dual! {
         assert_eq!(loaf.crumb(events::READY).unwrap(), Vec::<String>::new());
     }
 
+    async fn every_parameter_shape_is_filled_in() {
+        let l: Log = Log::default();
+        let (loaf, report) = Jam::new("shop")
+            .context(Config { bonus: 5 })
+            .slice(Shapes { log: l.clone() })
+            .slice(Base { log: Log::default() })
+            .slice(Doubler)
+            .load()
+            .await
+            .unwrap();
+        assert!(report.failures.is_empty(), "{:?}", report.failures);
+        loaf.start().await.unwrap();
+        loaf.emit(ORDER, Order { id: 7 }).await.unwrap();
+        // shapes: 10 + 7 + 5 = 22, then doubler: 44
+        assert_eq!(loaf.execute(TOTAL, 10, Order { id: 7 }).await.unwrap(), 44);
+        assert_eq!(
+            *l.lock().unwrap(),
+            ["bare", "bonus 5 on shop with 1 log, loaf:shop", "order 7"]
+        );
+    }
+
+    async fn a_missing_injected_value_fails_the_call_before_the_handler() {
+        let (loaf, _) = Jam::new("t")
+            .slice(NeedsConfig { ran: AtomicUsize::new(0) })
+            .load()
+            .await
+            .unwrap();
+        match loaf.start().await {
+            Err(Error::ContextMissing(ty)) => assert!(ty.ends_with("Config"), "{ty}"),
+            other => panic!("expected ContextMissing, got {other:?}"),
+        }
+        assert_eq!(loaf.get::<NeedsConfig>().unwrap().ran.load(Ordering::SeqCst), 0);
+    }
+
     async fn generic_slices_work() {
         let (loaf, _) = Jam::new("t")
             .slice(Holder { value: 7u32, seen: Mutex::new(None) })
@@ -262,6 +297,107 @@ dual! {
         loaf.start().await.unwrap();
         let h = loaf.get::<Holder<u32>>().unwrap();
         assert_eq!(h.seen.lock().unwrap().as_deref(), Some("7"));
+    }
+}
+
+// ----- flexible handler parameters ---------------------------------------------
+
+pub struct Order {
+    id: u64,
+}
+
+pub struct Config {
+    bonus: u32,
+}
+
+const ORDER: Signal<Order> = Signal::new("m:order");
+const TOTAL: Event<u32, Order> = Event::new("m:total");
+
+/// A user-defined parameter type: the engine fills it in through `FromCall`.
+pub struct Stamp(String);
+
+impl<A: Send + Sync + 'static> FromCall<A> for Stamp {
+    fn from_call(loaf: &Loaf, _args: &Arc<A>) -> Result<Self, Error> {
+        Ok(Stamp(format!("loaf:{}", loaf.name())))
+    }
+}
+
+struct Shapes {
+    log: Log,
+}
+
+#[slice(name = "shapes", depends(Base), allow(ORDER, TOTAL))]
+impl Shapes {
+    /// No parameters besides the slice.
+    #[on(events::INITIALIZE)]
+    async fn bare(self: Arc<Self>) -> Result<(), Error> {
+        log(&self.log, "bare");
+        Ok(())
+    }
+
+    /// Just the signal's args.
+    #[on(ORDER)]
+    async fn args_only(self: Arc<Self>, order: Arc<Order>) -> Result<(), Error> {
+        log(&self.log, format!("order {}", order.id));
+        Ok(())
+    }
+
+    /// Several injected parameters, in any order.
+    #[on(events::READY)]
+    async fn injected(
+        self: Arc<Self>,
+        config: Context<Config>,
+        loaf: Loaf,
+        base: Dep<Base>,
+        stamp: Stamp,
+    ) -> Result<(), Error> {
+        log(
+            &self.log,
+            format!(
+                "bonus {} on {} with {} log, {}",
+                config.bonus,
+                loaf.name(),
+                base.log.lock().unwrap().len(),
+                stamp.0
+            ),
+        );
+        Ok(())
+    }
+
+    /// An event: injected parameters first, the previous value last.
+    #[on(TOTAL)]
+    async fn total(
+        self: Arc<Self>,
+        order: Arc<Order>,
+        config: Context<Config>,
+        prev: u32,
+    ) -> Result<u32, Error> {
+        Ok(prev + order.id as u32 + config.bonus)
+    }
+}
+
+/// An event handler that only takes the previous value.
+struct Doubler;
+
+#[slice(name = "doubler", depends("shapes"))]
+impl Doubler {
+    #[on(TOTAL)]
+    async fn double(self: Arc<Self>, prev: u32) -> Result<u32, Error> {
+        Ok(prev * 2)
+    }
+}
+
+/// Needs a context value that may be missing.
+struct NeedsConfig {
+    ran: AtomicUsize,
+}
+
+#[slice(name = "needs-config")]
+impl NeedsConfig {
+    #[on(events::READY)]
+    async fn ready(self: Arc<Self>, _config: Context<Config>) -> Result<(), Error> {
+        self.ran.fetch_add(1, Ordering::SeqCst);
+        Ok(())
     }
 }
 
