@@ -23,9 +23,9 @@ cargo run -p sw-notes --example notes
 
 ## Boundaries
 
-- `sandwich` depends only on `tokio` (`rt`, `sync`). Dev-dependencies may add
-  `macros`, `rt-multi-thread` and `test-util`. Justify any other dependency.
-  `sandwich` never depends on SeaORM.
+- `sandwich` has no dependencies and stays runtime-agnostic: no spawning, no
+  timers, no runtime APIs. tokio is a dev-dependency only (tests, examples).
+  Justify any new dependency. `sandwich` never depends on SeaORM.
 - Never hold a lock across `.await`. `clippy::await_holding_lock` is denied
   for the whole workspace. Snapshot chains, then release the lock.
 - Never panic on one bad slice. A bad slice goes into `LoadReport::failures`

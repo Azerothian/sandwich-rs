@@ -134,6 +134,23 @@ dual! {
         assert_eq!(ok.execute(RECURSE, 0, ()).await.unwrap(), 10);
     }
 
+    async fn recursion_limit_survives_spawned_tasks() {
+        // the depth travels with the Loaf handle, so moving it into a new
+        // task does not reset the count
+        let (loaf, _) = load(Jam::new("t").allow(RECURSE).slice(
+            TestSlice::new("r").on(RECURSE, |cx, n: u32| async move {
+                tokio::spawn(async move { cx.loaf.execute(RECURSE, n + 1, ()).await })
+                    .await
+                    .expect("task")
+            }),
+        ))
+        .await;
+        assert!(matches!(
+            loaf.execute(RECURSE, 0, ()).await,
+            Err(Error::RecursionLimit { depth: MAX_DEPTH, .. })
+        ));
+    }
+
     async fn panic_routes_to_unhandled_rejection() {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let s = seen.clone();

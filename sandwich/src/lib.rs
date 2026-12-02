@@ -1,12 +1,14 @@
 //! # sandwich
 //!
-//! An async (tokio) port of the execution model of
+//! A runtime-agnostic async port of the execution model of
 //! [Azerothian/sandwich](https://github.com/Azerothian/sandwich): named
 //! lifecycle events, **slices** that handle them, per-event dependency rules
 //! that order the handlers, and chained execution where each handler gets the
 //! previous handler's result.
 //!
-//! Slices are ordinary Rust crates compiled in. See the repository README for
+//! The crate has no dependencies. It never spawns tasks, so any executor can
+//! drive it (the example below uses tokio). Slices are ordinary Rust crates
+//! compiled in. See the repository README for
 //! how to write one, and `docs/sandwich-rs.md` for the design.
 //!
 //! ```

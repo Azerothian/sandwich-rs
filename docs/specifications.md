@@ -10,7 +10,8 @@ under `sandwich/tests/` decide.
   package `1.1.1`, commit `223a80a` (the last commit before upstream's v2).
 - **Scope:** plan phases 0, 1, 2 and 2b, plus an API revision that fits the
   model to Rust (§12). Phase 4 extensions are not implemented.
-- **Toolchain:** Rust 2021, stable 1.85 or later, tokio 1.x.
+- **Toolchain:** Rust 2021, stable 1.85 or later. The engine has no
+  dependencies; the tests, examples and SeaORM crates use tokio 1.x.
 
 ## Contents
 
@@ -476,8 +477,10 @@ Two things follow from that:
   and so on. A call that is already running keeps using its snapshot, and
   changes apply from the next call.
 - Re-entrant calls are supported up to `MAX_DEPTH` (64) levels of nesting.
-  Depth is tracked in a tokio task-local, which `all` and `emit_all` carry
-  into each concurrent handler. Going deeper returns
+  The depth travels with the `Loaf` handle: the handle returned by `load` is
+  at depth 0, and each handler gets a `cx.loaf` one level deeper than its
+  caller's. Moving that handle into a spawned task keeps its depth, so the
+  limit can't be dodged that way. Going deeper returns
   `Err(RecursionLimit { event, depth: 64 })`.
 
 ### 7.7 Panics
@@ -563,10 +566,11 @@ warning.
 
 ## 9. Concurrency and runtime
 
-- The engine never spawns tasks and starts no runtime of its own. Loading,
-  `execute`, `all`, `emit` and the rest can be driven by any executor. tokio
-  is used only for its task-local, which tracks the recursion depth. Handlers
-  that use tokio I/O or timers still need a tokio runtime.
+- The engine is **runtime-agnostic**. It never spawns tasks, starts no
+  runtime, and uses no runtime APIs, so loading, `execute`, `all`, `emit` and
+  the rest can be driven by any executor (tokio, smol, a test executor).
+  Handlers that use a runtime's I/O or timers need that runtime; for example,
+  `sw-sea-orm` needs tokio, because sqlx is built with `runtime-tokio`.
 - Tests run under both `current_thread` and `multi_thread`. One test drives
   `load`, `all` and `emit_all` with no runtime at all.
 - State lives in a `std::sync::RwLock`. **No lock is held across an
@@ -574,8 +578,7 @@ warning.
   poisoned lock is recovered, never unwrapped.
 - A single `Loaf` can be cloned freely and used from many tasks at once. A
   stress test runs 200 concurrent `execute` calls.
-- The `sandwich` crate depends only on `tokio` with the `rt` and `sync`
-  features.
+- The `sandwich` crate has **no dependencies**: it uses only `std`.
 
 ---
 
@@ -720,6 +723,7 @@ This slice is named `notes`. It declares
 | `SHUTDOWN` runs in dependency order. | `SHUTDOWN` runs in **reverse** dependency order. | Dependents must stop before what they use |
 | `loaf.get(name)` | `loaf.get::<S>()` by type, or `loaf.get_named::<S>(name)`. | Rust fit |
 | `all()` uses `Promise.all`. | `all()` / `emit_all()` drive handlers concurrently on the current task, with no spawning and no runtime needed. | Rust fit |
+| Built on Node's event loop. | The engine depends on nothing and runs on any executor; the plan's "built on tokio" goal was dropped. | Rust fit: the core needs no runtime |
 | A missing required or `oneOf` dependency rejects `load()`. | Only that slice fails, and the failure cascades. | Plan §9 Q2 |
 | `oneOf` also orders slices (through `required.before`). | `oneOf` is a requirement only. | Plan §9 Q3 |
 | A failing `Load` rejects `load()`, and later slices don't load. | Only that slice fails. | Errors are data (plan §2 goal 5) |
@@ -738,7 +742,8 @@ This slice is named `notes`. It declares
 
 ## 13. Conformance tests
 
-Engine tests run under both tokio flavours through the `dual!` macro. Each
+Engine tests run under both tokio runtime flavours (`current_thread` and
+`multi_thread`) through the `dual!` macro. Each
 ported file lists, at its top, the jest cases it skips or adapts and why.
 
 | File | Covers |

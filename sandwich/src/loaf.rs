@@ -20,11 +20,11 @@ use crate::event::{events, Event, Key, Signal};
 use crate::slice::{event_type_of, handler, Ctx, DynSlice, Slice};
 
 /// Maximum nesting of re-entrant `execute` / `condition` / `all` / `emit`.
+///
+/// The depth travels with the [`Loaf`] handle: each handler gets a handle one
+/// level deeper than its caller's, so the limit holds even when a handler
+/// moves its handle into a spawned task.
 pub const MAX_DEPTH: usize = 64;
-
-tokio::task_local! {
-    static DEPTH: usize;
-}
 
 // ----- Jam ------------------------------------------------------------------
 
@@ -167,12 +167,15 @@ struct Inner {
 #[derive(Clone)]
 pub struct Loaf {
     inner: Arc<Inner>,
+    /// How many handlers deep this handle is (0 for the one `load` returns).
+    depth: usize,
 }
 
 impl std::fmt::Debug for Loaf {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Loaf")
             .field("name", &self.inner.name)
+            .field("depth", &self.depth)
             .finish()
     }
 }
@@ -204,6 +207,15 @@ impl Loaf {
                 name,
                 state: RwLock::new(state),
             }),
+            depth: 0,
+        }
+    }
+
+    /// A handle for a handler called from this one: one level deeper.
+    fn nested(&self) -> Self {
+        Loaf {
+            inner: self.inner.clone(),
+            depth: self.depth + 1,
         }
     }
 
@@ -398,12 +410,14 @@ impl Loaf {
     {
         let loaf = self.clone();
         Box::pin(async move {
-            let depth = DEPTH.try_with(|d| *d).unwrap_or(0);
-            if depth >= MAX_DEPTH {
-                return Err(Error::RecursionLimit { event, depth });
+            if loaf.depth >= MAX_DEPTH {
+                return Err(Error::RecursionLimit {
+                    event,
+                    depth: loaf.depth,
+                });
             }
-            let fut = (h.f)(loaf.clone(), input, args);
-            match DEPTH.scope(depth + 1, CatchUnwind(fut)).await {
+            let fut = (h.f)(loaf.nested(), input, args);
+            match CatchUnwind(fut).await {
                 Ok(r) => r.map_err(|e| e.attribute(event, &h.slice)),
                 Err(message) => {
                     let err = Error::HandlerPanicked {
