@@ -1,0 +1,19 @@
+[package]
+name = "sw-notes"
+description = "Example app slice: contributes a SeaORM entity to sw-sea-orm and seeds a note."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sandwich = { workspace = true }
+sw-sea-orm = { workspace = true }
+sea-orm = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,20 @@
+[package]
+name = "sw-sea-orm"
+description = "A sandwich slice that owns a SeaORM connection; other slices contribute entities through the `sea-orm:schema` waterfall."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[features]
+# `SchemaMode::Sync` (diff against an existing database) needs SeaORM's schema-sync.
+schema-sync = ["sea-orm/schema-sync"]
+
+[dependencies]
+sandwich = { workspace = true }
+# Postgres/MySQL: add "sqlx-postgres" / "sqlx-mysql" and "runtime-tokio-rustls".
+sea-orm = { workspace = true }
+
+[lints]
+workspace = true

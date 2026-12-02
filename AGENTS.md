@@ -1,0 +1,36 @@
+# AGENTS.md
+
+A Rust workspace that ports the sandwich execution model. The design is in
+[`docs/sandwich-rs.md`](docs/sandwich-rs.md), and the overview and deviations
+are in [`README.md`](README.md).
+
+## Commands
+
+Use the rustup toolchain (stable, 1.85 or later). On this machine
+`/usr/bin/cargo` is 1.75 and comes before `~/.cargo/bin` on `PATH`, so prefix
+commands with `PATH="$HOME/.cargo/bin:$PATH"` or call `~/.cargo/bin/cargo`.
+
+```sh
+cargo build                     # sandwich + sw-module1..3 (default-members)
+cargo test                      # same, fast
+cargo test --workspace          # also sw-sea-orm / sw-notes (pulls in sqlx)
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo run -p sandwich --example complex
+cargo run -p sw-notes --example notes
+```
+
+## Boundaries
+
+- `sandwich` depends only on `tokio` (`rt`, `sync`). Dev-dependencies may add
+  `macros`, `rt-multi-thread` and `test-util`. Justify any other dependency.
+  `sandwich` never depends on SeaORM.
+- Never hold a lock across `.await`. `clippy::await_holding_lock` is denied
+  for the whole workspace. Snapshot chains, then release the lock.
+- Never panic on one bad slice. A bad slice goes into `LoadReport::failures`.
+  Only a dependency cycle makes `load()` return `Err`.
+- Engine tests use the `dual!` macro (`sandwich/tests/common`), so each one
+  runs under both `current_thread` and `multi_thread`.
+- Keep `sw-sea-orm` and `sw-notes` out of `default-members`.
+- Ported tests track sandwich commit `223a80a` (package 1.1.1). Don't port
+  upstream v2 features (hooks, context, chain control) without a plan update.

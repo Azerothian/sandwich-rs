@@ -1,0 +1,20 @@
+[package]
+name = "sandwich"
+description = "Async (tokio) port of the Azerothian/sandwich execution model: slices, crumbs, dependency-ordered chains."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "sync", "macros", "rt-multi-thread", "test-util"] }
+sw-module1 = { workspace = true }
+sw-module2 = { workspace = true }
+sw-module3 = { workspace = true }
+
+[lints]
+workspace = true
