@@ -11,8 +11,7 @@ use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use crate::chains::{
-    panic_message, typed, AnyHandler, BoxFuture, CatchUnwind, Chains, EventType, Handler, JoinAll,
-    Snapshot,
+    panic_message, typed, AbortOnDrop, AnyHandler, BoxFuture, Chains, EventType, Handler, Snapshot,
 };
 use crate::deps::{check_normalised, normalise, sort_by_dependency_info, Dependency, Normalised};
 use crate::error::{Error, LoadError};
@@ -130,8 +129,11 @@ impl Jam {
     ///
     /// A bad slice goes into [`LoadReport::failures`], and slices that
     /// require it fail in turn. Only a dependency cycle (a configuration
-    /// error) returns `Err`.
+    /// error) or calling it outside a tokio runtime returns `Err`.
     pub async fn load(self) -> Result<(Loaf, LoadReport), LoadError> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(LoadError::NoRuntime);
+        }
         load(self).await
     }
 }
@@ -439,42 +441,82 @@ impl Loaf {
 
     // ----- execution ---------------------------------------------------------
 
-    /// Run one handler with the depth limit, panic catching and error
-    /// attribution. Boxed so the recursion through `UNHANDLED_REJECTION` has
-    /// a nameable `Send` type.
-    fn run_handler<T, A>(
+    /// Start one handler as a tokio task. The handler closure is called
+    /// inside the task, so a panic while building its future is caught too.
+    fn spawn_handler<T, A>(
         &self,
         event: &'static str,
-        h: Arc<Handler<T, A>>,
+        h: &Arc<Handler<T, A>>,
         input: T,
         args: Arc<A>,
+    ) -> Result<AbortOnDrop<Result<T, Error>>, Error>
+    where
+        T: Send + 'static,
+        A: Send + Sync + 'static,
+    {
+        if self.depth >= MAX_DEPTH {
+            return Err(Error::RecursionLimit {
+                event,
+                depth: self.depth,
+            });
+        }
+        let runtime = tokio::runtime::Handle::try_current().map_err(|_| Error::NoRuntime)?;
+        let (loaf, h) = (self.nested(), h.clone());
+        Ok(AbortOnDrop(
+            runtime.spawn(async move { (h.f)(loaf, input, args).await }),
+        ))
+    }
+
+    /// Wait for a spawned handler and attribute its result: an error gets
+    /// the event and slice, a panic becomes `HandlerPanicked` and is routed
+    /// to `UNHANDLED_REJECTION`. Boxed so the recursion through
+    /// `UNHANDLED_REJECTION` has a nameable `Send` type.
+    fn finish_handler<T, A>(
+        &self,
+        event: &'static str,
+        h: &Arc<Handler<T, A>>,
+        task: AbortOnDrop<Result<T, Error>>,
     ) -> BoxFuture<Result<T, Error>>
     where
         T: Send + 'static,
         A: Send + Sync + 'static,
     {
         let loaf = self.clone();
+        let slice = h.slice.clone();
         Box::pin(async move {
-            if loaf.depth >= MAX_DEPTH {
-                return Err(Error::RecursionLimit {
-                    event,
-                    depth: loaf.depth,
-                });
-            }
-            let fut = (h.f)(loaf.nested(), input, args);
-            match CatchUnwind(fut).await {
-                Ok(r) => r.map_err(|e| e.attribute(event, &h.slice)),
-                Err(message) => {
+            match task.await {
+                Ok(r) => r.map_err(|e| e.attribute(event, &slice)),
+                Err(join) if join.is_panic() => {
                     let err = Error::HandlerPanicked {
                         event,
-                        slice: h.slice.to_string(),
-                        message,
+                        slice: slice.to_string(),
+                        message: panic_message(join.into_panic().as_ref()),
                     };
                     loaf.route_panic(event, &err).await;
                     Err(err)
                 }
+                Err(_) => Err(Error::HandlerCancelled {
+                    event,
+                    slice: slice.to_string(),
+                }),
             }
         })
+    }
+
+    /// Run one handler to completion: spawn it, then wait for it.
+    async fn run_handler<T, A>(
+        &self,
+        event: &'static str,
+        h: Arc<Handler<T, A>>,
+        input: T,
+        args: Arc<A>,
+    ) -> Result<T, Error>
+    where
+        T: Send + 'static,
+        A: Send + Sync + 'static,
+    {
+        let task = self.spawn_handler(event, &h, input, args)?;
+        self.finish_handler(event, &h, task).await
     }
 
     /// Route a caught panic to `UNHANDLED_REJECTION` (unless it came from
@@ -524,11 +566,30 @@ impl Loaf {
             return Ok(Vec::new());
         };
         let args = Arc::new(args);
-        let futs = handlers
+        // start every handler before waiting on any, so they run in parallel
+        let tasks: Vec<_> = handlers
             .iter()
-            .map(|h| self.run_handler(event, h.clone(), start.clone(), args.clone()))
+            .map(|h| self.spawn_handler(event, h, start.clone(), args.clone()))
             .collect();
-        JoinAll::new(futs).await.into_iter().collect()
+        // wait for all of them, in chain order; the first error wins
+        let mut out = Vec::with_capacity(tasks.len());
+        let mut first_err = None;
+        for (h, task) in handlers.iter().zip(tasks) {
+            let r = match task {
+                Ok(task) => self.finish_handler(event, h, task).await,
+                Err(e) => Err(e),
+            };
+            match r {
+                Ok(v) => out.push(v),
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(out),
+        }
     }
 
     /// Run `ev`'s handlers in order, each getting the previous result (a
@@ -571,9 +632,10 @@ impl Loaf {
     }
 
     /// Run every handler concurrently (`Promise.all`), each with a clone of
-    /// `start`, on the current task. Results come back in chain order. If any
-    /// handler fails, the first error in chain order is returned after all
-    /// have finished.
+    /// `start`, as its own tokio task, so they run in parallel on a
+    /// multi-thread runtime. Results come back in chain order. If any handler
+    /// fails, the first error in chain order is returned after all have
+    /// finished.
     pub async fn all<T, A>(&self, ev: Event<T, A>, start: T, args: A) -> Result<Vec<T>, Error>
     where
         T: Clone + Send + 'static,
@@ -597,8 +659,9 @@ impl Loaf {
         }
     }
 
-    /// Run `sig`'s handlers concurrently on the current task. If any fails,
-    /// the first error in chain order is returned after all have finished.
+    /// Run `sig`'s handlers concurrently, each as its own tokio task. If any
+    /// fails, the first error in chain order is returned after all have
+    /// finished.
     pub async fn emit_all<A>(&self, sig: Signal<A>, args: A) -> Result<(), Error>
     where
         A: Send + Sync + 'static,

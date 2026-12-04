@@ -25,11 +25,15 @@ cargo run -p sw-notes --example notes
 
 ## Boundaries
 
-- `sandwich` has no dependencies and stays runtime-agnostic: no spawning, no
-  timers, no runtime APIs. tokio is a dev-dependency only (tests, examples).
-  The one exception is `sandwich-macros` behind the optional `macros`
-  feature, which stays **off by default**. Justify any new dependency.
-  `sandwich` never depends on SeaORM.
+- `sandwich` runs on tokio: every handler is a task spawned on the current
+  runtime, and `all` / `emit_all` start them all before awaiting any. Its
+  only dependencies are tokio (`rt` only; the app picks the runtime flavour)
+  and `sandwich-macros` behind the optional `macros` feature, which stays
+  **off by default**. Justify any new dependency. `sandwich` never depends
+  on SeaORM.
+- Spawned handler tasks are wrapped in `AbortOnDrop`, so dropping a call
+  cancels its handlers. Outside a runtime, return `NoRuntime`; never
+  panic.
 - `#[slice]` must expand to exactly what a hand-written `impl Slice` would
   do: no hidden runtime behaviour. Its compile errors are pinned by
   trybuild in `sandwich-macros/tests/ui`; after changing a message, run
@@ -38,7 +42,8 @@ cargo run -p sw-notes --example notes
 - Never hold a lock across `.await`. `clippy::await_holding_lock` is denied
   for the whole workspace. Snapshot chains, then release the lock.
 - Never panic on one bad slice. A bad slice goes into `LoadReport::failures`
-  as a `LoadError`. Only a dependency cycle makes `Jam::load()` return `Err`.
+  as a `LoadError`. Only a dependency cycle (or no tokio runtime) makes `Jam::load()` return
+  `Err`.
 - Keep the typestate: crumb configuration belongs on `Jam`, and a `Loaf` is
   always loaded. Slices declare everything (handlers, dependencies, `allow`,
   `ignore`) in `register`.
