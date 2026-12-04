@@ -1,6 +1,6 @@
 [package]
 name = "sandwich"
-description = "Runtime-agnostic async port of the Azerothian/sandwich execution model: slices, crumbs, dependency-ordered chains."
+description = "Tokio-based async port of the Azerothian/sandwich execution model: slices, crumbs, dependency-ordered chains."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -13,8 +13,11 @@ publish.workspace = true
 macros = ["dep:sandwich-macros"]
 
 [dependencies]
-# The engine is runtime-agnostic and uses only std. The one optional
-# dependency is the proc-macro crate behind the `macros` feature.
+# Handlers run as tokio tasks: `all` / `emit_all` run them in parallel, and a
+# panic comes back as a `JoinError`. Only the `rt` feature is needed; the app
+# picks its runtime flavour.
+tokio = { workspace = true, features = ["rt"] }
+# The proc-macro crate behind the `macros` feature.
 sandwich-macros = { workspace = true, optional = true }
 
 [dev-dependencies]

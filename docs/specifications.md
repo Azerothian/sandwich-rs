@@ -10,8 +10,8 @@ under `sandwich/tests/` decide.
   package `1.1.1`, commit `223a80a` (the last commit before upstream's v2).
 - **Scope:** plan phases 0, 1, 2 and 2b, plus an API revision that fits the
   model to Rust (§12). Phase 4 extensions are not implemented.
-- **Toolchain:** Rust 2021, stable 1.85 or later. The engine has no
-  dependencies; the tests, examples and SeaORM crates use tokio 1.x.
+- **Toolchain:** Rust 2021, stable 1.85 or later. The engine depends on
+  tokio 1.x (`rt` only) and runs handlers as tokio tasks (§9).
 
 ## Contents
 
@@ -596,9 +596,9 @@ returns the last handler's result. If the key has no chain, it returns
 async fn all<T: Clone, A>(&self, ev: Event<T, A>, start: T, args: A) -> Result<Vec<T>, Error>
 ```
 
-- Every handler is started with its own clone of `start`. The handlers are
-  driven **concurrently on the current task**. Nothing is spawned, so no
-  runtime is needed, but there is no multi-thread parallelism.
+- Every handler is started with its own clone of `start`, each as its own
+  **tokio task**, before any is awaited. On a multi-thread runtime they run
+  in parallel; on a current-thread runtime they interleave.
 - Results are returned in **chain order**.
 - If any handler fails, `all` waits for every handler to finish, then returns
   the first error in chain order.
@@ -612,7 +612,7 @@ async fn emit_all<A>(&self, sig: Signal<A>, args: A) -> Result<(), Error>  // co
 ```
 
 `emit` runs every handler in order, with the same `Arc<A>`, and the first
-error stops the chain. `emit_all` drives the handlers concurrently, like
+error stops the chain. `emit_all` runs the handlers as parallel tasks, like
 `all`. Neither needs `A: Clone`.
 
 ### 7.5 Managing chains
@@ -652,8 +652,9 @@ Two things follow from that:
 
 ### 7.7 Panics
 
-Every handler future is polled inside `catch_unwind`. Building the future
-counts too, because the handler closure runs inside it. A panic:
+Every handler runs as a spawned tokio task (§9), and a panic comes back as
+the task's `JoinError`. The handler closure is called inside the task, so a
+panic while building the future counts too. A panic:
 
 1. becomes `Error::HandlerPanicked { event, slice, message }`;
 2. emits `UNHANDLED_REJECTION` with that error, unless the panic came from an
@@ -684,6 +685,7 @@ slices; `Error` covers everything at runtime. Both are `Clone`, `Send`,
 | `RegisterPanicked { slice, message }` | `register` panicked | |
 | `LoadHandler(Error)` | The slice's `LOAD` handler failed or panicked | the inner error |
 | `Cycle(CycleError)` | The dependency graph has a cycle; this fails the whole `load()` | `Graph has a cycle. Topological sorting is not possible. …` |
+| `NoRuntime` | `load()` was called outside a tokio runtime; this fails the whole `load()` | `sandwich must be called from inside a tokio runtime …` |
 
 ### 8.2 `Error` (runtime)
 
@@ -692,7 +694,9 @@ slices; `Error` covers everything at runtime. Both are `Clone`, `Send`,
 | `EventTypeMismatch { event, expected, found }` | A call or `push` used the wrong key type |
 | `Handler { event, slice, source }` | A handler returned an error. Display: `` `event` handler in slice `slice` failed: source `` |
 | `HandlerPanicked { event, slice, message }` | A handler panicked |
+| `HandlerCancelled { event, slice }` | A handler's task was cancelled before it finished (the runtime is shutting down) |
 | `RecursionLimit { event, depth }` | Nesting went past `MAX_DEPTH` |
+| `NoRuntime` | An engine call that runs handlers was made outside a tokio runtime |
 | `SliceNotFound(name)` | Returned by `Error::missing` |
 | `NotReady(what)` | A slice resource isn't available (for example a DB before connect or after close) |
 | `ContextMissing(type_name)` | `Loaf::try_context::<T>()` found no `T` on the `Jam` (§3.3) |
@@ -734,21 +738,30 @@ warning.
 
 ## 9. Concurrency and runtime
 
-- The engine is **runtime-agnostic**. It never spawns tasks, starts no
-  runtime, and uses no runtime APIs, so loading, `execute`, `all`, `emit` and
-  the rest can be driven by any executor (tokio, smol, a test executor).
-  Handlers that use a runtime's I/O or timers need that runtime; for example,
-  `sw-sea-orm` needs tokio, because sqlx is built with `runtime-tokio`.
-- Tests run under both `current_thread` and `multi_thread`. One test drives
-  `load`, `all` and `emit_all` with no runtime at all.
+- The engine runs on **tokio**. Every handler runs as a task spawned on the
+  current runtime (`Handle::try_current`): `execute`, `condition` and `emit`
+  spawn one handler at a time and wait for it; `all` and `emit_all` spawn
+  them all first, so they run in parallel on a multi-thread runtime. The
+  crate uses only tokio's `rt` feature; the app picks the runtime flavour.
+- Outside a tokio runtime, `Jam::load()` returns `Err(LoadError::NoRuntime)`
+  and calls that run handlers return `Err(Error::NoRuntime)`. Nothing panics.
+- **Cancellation.** Dropping a call's future aborts the handler tasks it
+  spawned. Aborting is asynchronous: the runtime drops a handler's future
+  the next time it reaches that task, shortly after the call is dropped,
+  not inside the caller's `drop`. A handler task cancelled by its runtime
+  (for example while the runtime shuts down) returns
+  `Error::HandlerCancelled`.
+- Tests run under both `current_thread` and `multi_thread`. One test shows
+  `all` running two blocking handlers on two threads at once; another shows
+  every call failing cleanly outside a runtime.
 - State lives in a `std::sync::RwLock`. **No lock is held across an
   `.await`**, and `clippy::await_holding_lock` is denied workspace-wide. A
   poisoned lock is recovered, never unwrapped.
 - A single `Loaf` can be cloned freely and used from many tasks at once. A
   stress test runs 200 concurrent `execute` calls.
-- The `sandwich` crate has **no dependencies**: it uses only `std`. The
-  optional `macros` feature adds the `sandwich-macros` proc-macro crate
-  (`syn`, `quote`, `proc-macro2`, compile time only).
+- The `sandwich` crate depends only on **tokio** (`rt`). The optional
+  `macros` feature adds the `sandwich-macros` proc-macro crate (`syn`,
+  `quote`, `proc-macro2`, compile time only).
 
 ---
 
@@ -934,8 +947,8 @@ This slice is named `notes`. It declares
 | A slice object carries `dependencies`, `allow` and `ignore` properties. | They are declared in `register` through the `Registrar`, with typed keys and optional typed slice references. | Rust fit: one place, no strings |
 | `SHUTDOWN` runs in dependency order. | `SHUTDOWN` runs in **reverse** dependency order. | Dependents must stop before what they use |
 | `loaf.get(name)` | `loaf.get::<S>()` by type, or `loaf.get_named::<S>(name)`. | Rust fit |
-| `all()` uses `Promise.all`. | `all()` / `emit_all()` drive handlers concurrently on the current task, with no spawning and no runtime needed. | Rust fit |
-| Built on Node's event loop. | The engine depends on nothing and runs on any executor; the plan's "built on tokio" goal was dropped. | Rust fit: the core needs no runtime |
+| `all()` uses `Promise.all`. | `all()` / `emit_all()` spawn every handler as a tokio task, so they run in parallel across threads. | Rust fit: real parallelism |
+| Built on Node's event loop. | Built on tokio: every handler is a tokio task. | Plan §2 (the "built on tokio" goal) |
 | A missing required or `oneOf` dependency rejects `load()`. | Only that slice fails, and the failure cascades. | Plan §9 Q2 |
 | `oneOf` also orders slices (through `required.before`). | `oneOf` is a requirement only. | Plan §9 Q3 |
 | A failing `Load` rejects `load()`, and later slices don't load. | Only that slice fails. | Errors are data (plan §2 goal 5) |
@@ -964,7 +977,7 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/kitchen.rs` | `kitchen.test.ts`: requirements, sorting, normalisation |
 | `sandwich/tests/chains.rs` | `chains.test.ts` and `waterfall.test.ts`; `ignoreReturn` cases become signal cases |
 | `sandwich/tests/loaf.rs` | `loaf.test.ts`, the failure policy in §4.4, typed dependencies, reverse shutdown |
-| `sandwich/tests/async_semantics.rs` | Concurrency in `all` and `emit_all`, strict ordering in `execute`, re-entrancy, the recursion limit, panic routing, type mismatches, running with no runtime, changing chains from inside handlers, a stress test |
+| `sandwich/tests/async_semantics.rs` | Concurrency in `all` and `emit_all`, strict ordering in `execute`, re-entrancy, the recursion limit, panic routing (including a panic while building the future), type mismatches, parallel handlers on two threads, cancellation aborting spawned handlers, failing cleanly outside a runtime, changing chains from inside handlers, a stress test |
 | `sandwich/tests/complex_example.rs` | The complex example, line by line, both in-process and from the compiled example binary |
 | `sandwich/tests/app_example.rs` | The `app` example's output, line by line (§11.2) |
 | `sandwich/tests/context.rs` | App context (§3.3): reading it from `LOAD` and lifecycle handlers, missing values, replacement, shared `Arc`s; cross-slice `get` / `get_named`, including from `LOAD` and for failed slices |

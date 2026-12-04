@@ -8,7 +8,6 @@
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -166,22 +165,6 @@ impl Chains {
     }
 }
 
-/// Polls a future inside `catch_unwind`, so a panicking handler becomes an
-/// `Err` instead of tearing down the caller.
-pub(crate) struct CatchUnwind<F: ?Sized>(pub Pin<Box<F>>);
-
-impl<F: Future + ?Sized> Future for CatchUnwind<F> {
-    type Output = Result<F::Output, String>;
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let fut = self.0.as_mut();
-        match std::panic::catch_unwind(AssertUnwindSafe(|| fut.poll(cx))) {
-            Ok(Poll::Pending) => Poll::Pending,
-            Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
-            Err(payload) => Poll::Ready(Err(panic_message(payload.as_ref()))),
-        }
-    }
-}
-
 pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
         (*s).to_string()
@@ -192,47 +175,21 @@ pub(crate) fn panic_message(payload: &(dyn Any + Send)) -> String {
     }
 }
 
-/// Drive several futures concurrently on the current task and collect their
-/// outputs in input order. No task is spawned, so no runtime is needed.
-pub(crate) struct JoinAll<T> {
-    futs: Vec<Option<BoxFuture<T>>>,
-    out: Vec<Option<T>>,
-}
+/// A spawned handler task that is aborted if this is dropped first, so
+/// cancelling a call (dropping its future) also cancels the handlers it
+/// spawned, as it did when handlers ran on the caller's task.
+pub(crate) struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
 
-impl<T> JoinAll<T> {
-    pub fn new(futs: Vec<BoxFuture<T>>) -> Self {
-        let out = futs.iter().map(|_| None).collect();
-        JoinAll {
-            futs: futs.into_iter().map(Some).collect(),
-            out,
-        }
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
     }
 }
 
-// Never pin-projects into `T` or the futures (they are boxed), so moving a
-// `JoinAll` is always fine.
-impl<T> Unpin for JoinAll<T> {}
-
-impl<T> Future for JoinAll<T> {
-    type Output = Vec<T>;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Vec<T>> {
-        let this = self.get_mut();
-        let mut pending = false;
-        for (slot, out) in this.futs.iter_mut().zip(this.out.iter_mut()) {
-            if let Some(f) = slot {
-                match f.as_mut().poll(cx) {
-                    Poll::Ready(v) => {
-                        *out = Some(v);
-                        *slot = None;
-                    }
-                    Poll::Pending => pending = true,
-                }
-            }
-        }
-        if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(this.out.iter_mut().filter_map(Option::take).collect())
-        }
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        // a no-op once the task has finished
+        self.0.abort();
     }
 }

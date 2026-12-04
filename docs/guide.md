@@ -52,9 +52,8 @@ no plugin loading at runtime.
 ### 2.1 Requirements
 
 - Rust **1.85** or later (2021 edition).
-- An async executor for your `main`. The examples use
-  [tokio](https://tokio.rs). The engine itself has no dependencies and works
-  with any executor (see [§15](#15-runtimes)).
+- [tokio](https://tokio.rs) for your `main`: the engine runs every handler
+  as a tokio task (see [§15](#15-runtimes)).
 
 ### 2.2 Add the dependency
 
@@ -559,7 +558,8 @@ can deadlock if another handler needs the same lock.
 There are two error types:
 
 - **`LoadError`**, while loading. Per-slice problems land in
-  `report.failures`. Only a dependency cycle makes `load()` itself fail.
+  `report.failures`. Only a dependency cycle, or calling it outside a tokio
+  runtime, makes `load()` itself fail.
 - **`Error`**, at runtime, from handlers and engine calls. `?` converts a
   `LoadError` into an `Error`.
 
@@ -702,14 +702,22 @@ Useful checks:
 
 ## 15. Runtimes
 
-The engine never spawns tasks and uses no runtime APIs, so any executor can
-drive it: tokio, smol, async-std, or a test executor. `all()` and
-`emit_all()` run their handlers concurrently **on the calling task**, with
-no parallelism across threads. For CPU-heavy work, a handler can hand off
-itself (for example `tokio::task::spawn_blocking`).
+The engine runs on tokio: every handler is a task spawned on the current
+runtime.
 
-Your *handlers* may still need a specific runtime. `sw-sea-orm` needs tokio
-because sqlx does its I/O on it.
+- `execute`, `condition` and `emit` run one handler at a time, in chain
+  order.
+- `all()` and `emit_all()` start every handler before waiting for any, so on
+  a multi-thread runtime (`#[tokio::main]`'s default) they run **in
+  parallel** on different threads. On a `current_thread` runtime they
+  interleave on one thread.
+- Dropping a call (for example in a `tokio::time::timeout` or `select!`)
+  aborts the handlers it started.
+- Outside a tokio runtime, `load()` returns `LoadError::NoRuntime` and other
+  calls return `Error::NoRuntime`.
+
+Handlers still shouldn't block their thread for long: use
+`tokio::task::spawn_blocking` for CPU-heavy or blocking work.
 
 ---
 
@@ -724,6 +732,8 @@ because sqlx does its I/O on it.
 | `ContextMissing` | A `Context<T>` parameter or `try_context::<T>()`, but `main` never called `.context(T)` on the `Jam`. |
 | `SliceNotFound` from a `Dep<S>` parameter | No slice of type `S` loaded: it isn't in the `Jam`, or it is in `report.failures`. |
 | `RecursionLimit` | Handlers call `execute` / `emit` on each other in a loop deeper than 64 levels. |
+| `NoRuntime` | `load()` or a call ran outside a tokio runtime: call it from `#[tokio::main]` / `#[tokio::test]` or inside `Runtime::block_on`. |
+| `HandlerCancelled` | The runtime shut down (or aborted the task) while a handler was running. |
 | "future cannot be sent between threads safely" | A handler holds a `Mutex` guard (or another non-`Send` value) across an `.await` ([§10](#10-slice-state)). |
 | `#[slice]` says "a handler takes `self: Arc<Self>`" | Change `&self` to `self: Arc<Self>`. |
 | "this method can't handle a `Signal<..>`" / "an `Event<..>`" | The handler's parameters or return type don't fit the key. A signal handler returns `Result<(), Error>`; an event handler takes the previous value **last** and returns `Result<T, Error>`; every other parameter must be one of [§4.3](#43-handler-parameters). |
