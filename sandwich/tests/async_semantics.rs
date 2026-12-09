@@ -255,16 +255,112 @@ fn block_on<F: std::future::Future>(f: F) -> F::Output {
 }
 
 #[test]
-fn all_and_emit_all_need_no_runtime() {
-    // all() drives its handlers on the current task; nothing is spawned
-    let (loaf, _) = block_on(
+fn outside_a_tokio_runtime_calls_fail_without_panicking() {
+    let jam = || {
         Jam::new("t")
             .allow(PING)
             .slice(TestSlice::new("a").on(PING, |_cx, n: u32| async move { Ok(n + 1) }))
-            .slice(TestSlice::new("b").on(PING, |_cx, n: u32| async move { Ok(n + 2) }))
-            .load(),
+    };
+    // load() checks first
+    assert!(matches!(
+        block_on(jam().load()),
+        Err(sandwich::LoadError::NoRuntime)
+    ));
+
+    // a Loaf taken out of its runtime: every call returns NoRuntime
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (loaf, _) = rt.block_on(jam().load()).unwrap();
+    drop(rt);
+    assert!(matches!(
+        block_on(loaf.execute(PING, 1, ())),
+        Err(Error::NoRuntime)
+    ));
+    assert!(matches!(
+        block_on(loaf.all(PING, 1, ())),
+        Err(Error::NoRuntime)
+    ));
+    assert!(
+        matches!(block_on(loaf.emit_all(SPIN, ())), Ok(())),
+        "no handlers, nothing to spawn"
+    );
+    assert_eq!(
+        Error::NoRuntime.to_string(),
+        "sandwich must be called from inside a tokio runtime (handlers run as tokio tasks)"
+    );
+}
+
+/// Each handler blocks its thread until the other has started too, so this
+/// only finishes if they run on two threads at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_runs_handlers_in_parallel_on_a_multi_thread_runtime() {
+    let started = Arc::new(AtomicUsize::new(0));
+    let handler = |started: Arc<AtomicUsize>| {
+        move |_cx, n: u32| {
+            let started = started.clone();
+            async move {
+                started.fetch_add(1, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                // a blocking wait: the other handler can only run on another thread
+                while started.load(Ordering::SeqCst) < 2 {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "handlers ran one at a time"
+                    );
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Ok(n + 1)
+            }
+        }
+    };
+    let (loaf, _) = load(
+        Jam::new("t")
+            .allow(PING)
+            .slice(TestSlice::new("a").on(PING, handler(started.clone())))
+            .slice(TestSlice::new("b").on(PING, handler(started.clone()))),
     )
-    .unwrap();
-    assert_eq!(block_on(loaf.all(PING, 1, ())).unwrap(), [2, 3]);
-    assert!(block_on(loaf.emit_all(SPIN, ())).is_ok());
+    .await;
+    assert_eq!(loaf.all(PING, 1, ()).await.unwrap(), [2, 2]);
+}
+
+dual! {
+    async fn dropping_a_call_aborts_the_handlers_it_spawned() {
+        let finished = Arc::new(AtomicUsize::new(0));
+        let f = finished.clone();
+        let (loaf, _) = load(
+            Jam::new("t").allow(PING).slice(TestSlice::new("slow").on(PING, move |_cx, n: u32| {
+                let f = f.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    f.fetch_add(1, Ordering::SeqCst);
+                    Ok(n)
+                }
+            })),
+        )
+        .await;
+        // give up on both calls long before the handlers finish
+        let r = tokio::time::timeout(Duration::from_millis(20), loaf.all(PING, 1, ())).await;
+        assert!(r.is_err());
+        let r = tokio::time::timeout(Duration::from_millis(20), loaf.execute(PING, 1, ())).await;
+        assert!(r.is_err());
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert_eq!(finished.load(Ordering::SeqCst), 0, "the spawned handlers were aborted");
+    }
+
+    async fn a_panic_while_building_the_handler_future_is_caught() {
+        let (loaf, _) = load(
+            Jam::new("t")
+                .allow(PING)
+                .slice(TestSlice::new("eager").on(PING, |_cx, _n: u32| -> std::future::Ready<Result<u32, Error>> {
+                    panic!("before the future")
+                })),
+        )
+        .await;
+        let e = loaf.execute(PING, 1, ()).await.unwrap_err();
+        assert!(
+            matches!(&e, Error::HandlerPanicked { slice, message, .. } if slice == "eager" && message == "before the future"),
+            "{e}"
+        );
+    }
 }

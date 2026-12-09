@@ -1,6 +1,6 @@
 # sandwich-rs
 
-A runtime-agnostic async Rust port of the execution model of
+A tokio-based async Rust port of the execution model of
 [Azerothian/sandwich](https://github.com/Azerothian/sandwich). It has named
 lifecycle events, **slices** that handle them, per-event dependency rules that
 order the handlers, and chained (waterfall) execution where each handler gets
@@ -22,7 +22,7 @@ upstream's v2 rewrite). The Rust tests port that commit's jest suites.
 
 | Crate | What it is |
 | --- | --- |
-| [`sandwich`](sandwich) | The engine: `Jam`, `Loaf`, `Slice`, `Event<T, A>`, `Signal<A>`, dependencies. No dependencies: it runs on any executor. |
+| [`sandwich`](sandwich) | The engine: `Jam`, `Loaf`, `Slice`, `Event<T, A>`, `Signal<A>`, dependencies. Runs every handler as a tokio task; `all` / `emit_all` run them in parallel. |
 | [`sandwich-macros`](sandwich-macros) | The `#[slice]` attribute macro, re-exported as `sandwich::slice` with the `macros` feature (off by default). |
 | [`slices/sw-module1..3`](slices) | The README "complex example" slices. |
 | [`slices/sw-sea-orm`](slices/sw-sea-orm) | A slice that owns a SeaORM connection. Other slices add entities through the `sea-orm:schema` waterfall. |

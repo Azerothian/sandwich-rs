@@ -36,6 +36,12 @@ pub enum Error {
     SliceNotFound(String),
     /// A resource a slice owns is not available yet (or any more).
     NotReady(String),
+    /// The call was made outside a tokio runtime. Handlers run as tokio
+    /// tasks, so every engine call needs one.
+    NoRuntime,
+    /// A handler's task was cancelled before it finished (the runtime is
+    /// shutting down, or the task was aborted).
+    HandlerCancelled { event: &'static str, slice: String },
     /// `Loaf::try_context` found no value of this type. Provide one with
     /// `Jam::context`.
     ContextMissing(&'static str),
@@ -72,6 +78,9 @@ pub enum LoadError {
     LoadHandler(Error),
     /// The dependency graph has a cycle. This fails the whole `load()`.
     Cycle(CycleError),
+    /// `load()` was called outside a tokio runtime. This fails the whole
+    /// `load()`.
+    NoRuntime,
 }
 
 /// A cycle found while sorting slices. Mirrors sandwich's `AdjacencyError`.
@@ -84,6 +93,9 @@ pub struct CycleError {
     /// Slices left unsorted (on, or behind, a cycle).
     pub unsorted: Vec<String>,
 }
+
+const NO_RUNTIME: &str =
+    "sandwich must be called from inside a tokio runtime (handlers run as tokio tasks)";
 
 #[derive(Debug)]
 struct Message(String);
@@ -180,6 +192,10 @@ impl fmt::Display for Error {
             Error::ContextMissing(ty) => {
                 write!(f, "no `{ty}` context was provided to the Jam")
             }
+            Error::NoRuntime => f.write_str(NO_RUNTIME),
+            Error::HandlerCancelled { event, slice } => {
+                write!(f, "`{event}` handler in slice `{slice}` was cancelled")
+            }
             Error::Load(e) => write!(f, "{e}"),
             Error::Custom(source) => write!(f, "{source}"),
         }
@@ -214,6 +230,7 @@ impl fmt::Display for LoadError {
             }
             LoadError::LoadHandler(e) => write!(f, "{e}"),
             LoadError::Cycle(c) => write!(f, "{c}"),
+            LoadError::NoRuntime => f.write_str(NO_RUNTIME),
         }
     }
 }

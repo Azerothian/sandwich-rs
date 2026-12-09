@@ -27,6 +27,24 @@ impl Drop for DropGuard {
     }
 }
 
+/// Wait (up to a second) until `n` handlers have been dropped. Aborting a
+/// spawned task is asynchronous: the runtime drops it the next time it gets
+/// to it, not inside the caller's `drop`.
+async fn dropped_within(dropped: &AtomicUsize, n: usize) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while dropped.load(Ordering::SeqCst) < n {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{} of {n} in-flight handlers dropped",
+            dropped.load(Ordering::SeqCst)
+        );
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // and no more than that
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(dropped.load(Ordering::SeqCst), n);
+}
+
 // ----- compile-time guarantees --------------------------------------------------
 
 fn assert_send<T: Send>(_: &T) {}
@@ -87,7 +105,8 @@ dual! {
         .unwrap();
         let r = tokio::time::timeout(Duration::from_millis(20), loaf.execute(NUM, 1, ())).await;
         assert!(r.is_err(), "the call should time out");
-        assert_eq!(dropped.load(Ordering::SeqCst), 1, "the in-flight handler is dropped");
+        // the handler task is aborted; the runtime drops it soon after
+        dropped_within(&dropped, 1).await;
 
         // nothing is left locked or half-done
         loaf.clear(NUM);
@@ -112,7 +131,7 @@ dual! {
         }
         let r = tokio::time::timeout(Duration::from_millis(20), loaf.all(NUM, 0, ())).await;
         assert!(r.is_err());
-        assert_eq!(dropped.load(Ordering::SeqCst), 5);
+        dropped_within(&dropped, 5).await;
     }
 
     // ----- concurrency -------------------------------------------------------------
