@@ -655,7 +655,10 @@ pub struct Db {
 }
 ```
 
-The canonical name wins when both are set, then the aliases in order.
+Within one layer the canonical name wins, then the aliases in order. But
+layers come first: an old name still set in the process environment (or
+with `with_env`) beats the new name in a `.env` file, so a deployment that
+hasn't been updated isn't overridden by a stale file.
 Aliases are used exactly as written; the prefix doesn't apply to them. A
 bad value names the variable that was actually used.
 
@@ -687,7 +690,10 @@ for name in loaf.unread_env_names("SHOP_") {
 `f.source` is a `ValueSource`: `Default`, `SliceDefault { slice }`,
 `Env { name }` (the process), `DotEnv { file, name }`, `WithEnv { name }`
 or `Code` (`Jam::configure` changed it). A variable that is set counts as
-the source even when its value equals the default. `f.info` is the field's
+the source even when its value equals the default. `Code` and
+`SliceDefault` are found by comparing values, so a closure that sets a
+field to the value it already has doesn't show. A secret's default is
+reported as `***`. `f.info` is the field's
 `FieldInfo`: its canonical variable, aliases, default as text, whether it
 is required or secret, the list separator, the kind of value and its doc
 comment. That is enough to generate a `.env.example`. `Shop::fields()`

@@ -243,7 +243,7 @@ pub fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
         let show = |v: TokenStream2| {
             quote!({
                 let __v = #v;
-                #cfg::EnvValue::to_env(__v).or_else(|| (&&#cfg::__private::Show(__v)).__sandwich_show())
+                #cfg::EnvValue::to_env(__v).or_else(|| (&&&#cfg::__private::Show(__v)).__sandwich_show())
             })
         };
         let (expr, apply, inner, required, value_kind, value) = match kind {
@@ -346,7 +346,10 @@ pub fn expand(input: TokenStream2) -> syn::Result<TokenStream2> {
                 .with_doc(#doc)
         );
         if let Some(d) = default_text {
-            info = quote!(#info.with_default(#d));
+            // a secret's default is a secret too: never in reports
+            info = quote!(#info.with_default(
+                if <#inner as #cfg::EnvValue>::SECRET { "***" } else { #d }
+            ));
         }
         if let Kind::Vec(_) = kind {
             info = quote!(#info.with_separator(#sep));

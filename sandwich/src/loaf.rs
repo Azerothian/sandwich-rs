@@ -514,7 +514,9 @@ impl Loaf {
             .unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Add or replace the report for a section.
+    /// Add the report for a section, or replace a lazy read's. A report
+    /// from `load()` is kept: it has the declaring slices, their defaults
+    /// and the failure the `LoadReport` lists.
     fn record(&self, report: SectionReport) {
         let mut registry = self
             .inner
@@ -522,13 +524,8 @@ impl Loaf {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         match registry.iter_mut().find(|r| r.type_id == report.type_id) {
-            Some(r) => {
-                let declared_by = std::mem::take(&mut r.declared_by);
-                *r = report;
-                if r.declared_by.is_empty() {
-                    r.declared_by = declared_by;
-                }
-            }
+            Some(r) if r.from_load => {}
+            Some(r) => *r = report,
             None => registry.push(report),
         }
     }
@@ -1236,7 +1233,9 @@ fn read_sections(loaf: &Loaf, toasts: &mut Vec<Toast>, failures: &mut Vec<SliceF
             loaf.env(),
             declared_by,
         );
-        loaf.record(built.report);
+        let mut report = built.report;
+        report.from_load = true;
+        loaf.record(report);
         match built.value {
             Ok(value) => {
                 let value: AnyValue = value;

@@ -27,15 +27,19 @@ pub(crate) fn read(path: &Path) -> Result<Option<Vec<(String, String)>>, DotEnvE
 
 type ParseError = (Option<usize>, Option<String>, String);
 
-/// Parse `.env` contents. An error has the line number and variable name
-/// when they can be found, and never the line's text.
+/// Files longer than this get no line number in a syntax error (finding it
+/// re-parses each prefix of the file).
+const MAX_LOCATED_LINES: usize = 10_000;
+
+/// Parse `.env` contents. An error has the line number, and the variable
+/// when it is certain, and never the line's text.
 pub(crate) fn parse(contents: &str) -> Result<Vec<(String, String)>, ParseError> {
     // dotenvy skips a byte order mark only when it loads a file itself
     let contents = contents.strip_prefix('\u{feff}').unwrap_or(contents);
     dotenvy::from_read_iter(contents.as_bytes())
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| match e {
-            dotenvy::Error::LineParse(text, _) => invalid_line(contents, &text),
+            dotenvy::Error::LineParse(text, index) => invalid_line(contents, &text, index),
             dotenvy::Error::Io(e) => (None, None, format!("the file can't be read: {e}")),
             // `EnvVar` carries no value; anything newer is described
             // without its payload, which may hold the line
@@ -43,24 +47,80 @@ pub(crate) fn parse(contents: &str) -> Result<Vec<(String, String)>, ParseError>
         })
 }
 
-fn invalid_line(contents: &str, text: &str) -> ParseError {
-    let message = "the line is invalid".to_string();
-    let Some(at) = contents.find(text) else {
+/// The first error dotenvy reports for `contents`, if it is a syntax error.
+fn first_line_error(contents: &str) -> Option<String> {
+    match dotenvy::from_read_iter(contents.as_bytes()).find_map(Result::err)? {
+        dotenvy::Error::LineParse(text, _) => Some(text),
+        _ => None,
+    }
+}
+
+/// Locate the item dotenvy failed on. `text` is what it failed on: the
+/// whole item (one logical line, which a quoted value can spread over
+/// several lines) for an error in the name, or just the value for an error
+/// in the value. Searching the file for it could match inside an earlier
+/// multi-line value, so instead parse growing prefixes of the file: dotenvy
+/// reads line by line, so the shortest prefix that fails with exactly
+/// `text` ends on its last line, and it starts that many lines up.
+fn invalid_line(contents: &str, text: &str, index: usize) -> ParseError {
+    let mut ends = contents
+        .match_indices('\n')
+        .map(|(i, _)| i + 1)
+        .collect::<Vec<_>>();
+    if ends.last() != Some(&contents.len()) {
+        ends.push(contents.len());
+    }
+    let last = if ends.len() > MAX_LOCATED_LINES {
+        None
+    } else {
+        ends.iter()
+            .position(|&end| first_line_error(&contents[..end]).as_deref() == Some(text))
+    };
+    let Some(last) = last else {
         return (None, None, "a line is invalid".to_string());
     };
-    let start = contents[..at].rfind('\n').map_or(0, |nl| nl + 1);
-    let number = contents[..start].matches('\n').count() + 1;
-    let line = contents[start..]
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim_start();
-    // the name, if the part up to `=` is a valid assignment on its own
-    let name = line.find('=').and_then(|eq| {
-        dotenvy::from_read_iter(&line.as_bytes()[..=eq])
-            .next()?
-            .ok()
-            .map(|(name, _)| name)
-    });
-    (Some(number), name, message)
+    let spread = text
+        .strip_suffix('\n')
+        .unwrap_or(text)
+        .matches('\n')
+        .count();
+    let first = last.saturating_sub(spread);
+    let line = contents.lines().nth(first).unwrap_or_default();
+    (
+        Some(first + 1),
+        certain_name(line, text, index),
+        "the line is invalid".to_string(),
+    )
+}
+
+/// The variable a failing item assigns, only when it is certain. `line` is
+/// the item's first line in the file. Either dotenvy failed in the value
+/// (`text` is the value, and the line is `NAME=` then that value), or it
+/// failed on the whole item after its `=`. The name must also be
+/// conventional (`[A-Z_][A-Z0-9_]*`, after an optional `export`). A line
+/// that fails in its name, or doesn't look like an assignment (a stray
+/// piece of a secret), gets no name.
+fn certain_name(line: &str, text: &str, index: usize) -> Option<String> {
+    let line = line.trim_end();
+    let text_first = text.lines().next().unwrap_or_default().trim_end();
+    let head = if line == text_first || line.trim_start() == text_first {
+        // the whole item: it must have failed after its `=`
+        let eq = line.find('=')?;
+        // `index` counts from the start of the item, like `eq`
+        if index <= eq {
+            return None;
+        }
+        &line[..eq]
+    } else {
+        // just the value: the line is `NAME=` + whitespace + the value
+        let head = line.strip_suffix(text_first)?.trim_end();
+        head.strip_suffix('=')?
+    };
+    let head = head.trim();
+    let name = head.strip_prefix("export ").map_or(head, str::trim);
+    let conventional = name.starts_with(|c: char| c.is_ascii_uppercase() || c == '_')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+    conventional.then(|| name.to_string())
 }

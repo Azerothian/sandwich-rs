@@ -163,6 +163,58 @@ fn a_bad_alias_value_names_the_alias_and_missing_names_all() {
     assert!(err.to_string().contains("`OLD_PORT`"), "{err}");
 }
 
+/// The canonical name in a lower layer loses to an alias in a higher one: a
+/// deployment still setting the old name beats a stale `.env`.
+#[test]
+fn layer_order_wins_over_name_order() {
+    let mut env = Env::isolated();
+    env.add_dotenv_vars(".env", [("APP_DATABASE_URL", "postgres://stale-file")]);
+    env.set("DB_URL", "postgres://deploy");
+    assert_eq!(Db::from_env(&env).unwrap().url, "postgres://deploy");
+    assert_eq!(
+        env.source_any(&["APP_DATABASE_URL", "DATABASE_URL", "DB_URL"]),
+        Some(ValueSource::WithEnv {
+            name: "DB_URL".into()
+        })
+    );
+    // within one layer the canonical name still wins
+    env.set("APP_DATABASE_URL", "postgres://new");
+    assert_eq!(Db::from_env(&env).unwrap().url, "postgres://new");
+    // an empty canonical value in a higher layer hides that name below,
+    // but an alias in a lower layer can still supply the value
+    let mut env = Env::isolated();
+    env.set("APP_DATABASE_URL", "");
+    env.add_dotenv_vars(
+        ".env",
+        [("APP_DATABASE_URL", "x"), ("DB_URL", "postgres://alias")],
+    );
+    assert_eq!(
+        env.get_any(&["APP_DATABASE_URL", "DB_URL"]),
+        Some(("DB_URL", "postgres://alias".into()))
+    );
+}
+
+/// The process environment (`PATH`, always set) beats a canonical name in
+/// a `.env` file when `PATH` is the alias.
+#[test]
+fn an_alias_in_the_process_beats_the_canonical_name_in_a_file() {
+    #[derive(Debug, Section)]
+    struct Search {
+        #[env("SW_TEST_SEARCH_PATH", alias = "PATH")]
+        path: String,
+    }
+    let mut env = Env::process();
+    env.add_dotenv_vars(".env", [("SW_TEST_SEARCH_PATH", "/from-file")]);
+    let search = Search::from_env(&env).unwrap();
+    assert_ne!(search.path, "/from-file");
+    assert_eq!(
+        env.source_any(&["SW_TEST_SEARCH_PATH", "PATH"]),
+        Some(ValueSource::Env {
+            name: "PATH".into()
+        })
+    );
+}
+
 // ----- field metadata -------------------------------------------------------
 
 #[test]
@@ -187,7 +239,8 @@ fn the_derive_lists_every_env_field() {
 
     let password = &fields[1];
     assert!(password.secret && !password.required);
-    assert_eq!(password.default, Some(""));
+    // a secret's default is never shown
+    assert_eq!(password.default, Some("***"));
     assert_eq!(password.kind, ValueKind::Text);
 
     assert_eq!(fields[2].default, Some("4"));
@@ -249,6 +302,70 @@ impl FromEnv for Bare {
     fn apply_env(&mut self, _: &Env) -> Result<(), SectionError> {
         Ok(())
     }
+}
+
+/// A field type with both `Display` and `Debug` and no `to_env`.
+#[derive(Debug, Clone, PartialEq)]
+struct Shown(u8);
+impl std::fmt::Display for Shown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "display-{}", self.0)
+    }
+}
+impl sandwich::config::EnvValue for Shown {
+    fn parse_env(s: &str) -> Result<Self, String> {
+        s.parse().map(Shown).map_err(|_| "a number".into())
+    }
+}
+
+/// Only `Debug`.
+#[derive(Debug, Clone, PartialEq)]
+struct DebugOnly(u8);
+impl sandwich::config::EnvValue for DebugOnly {
+    fn parse_env(s: &str) -> Result<Self, String> {
+        s.parse().map(DebugOnly).map_err(|_| "a number".into())
+    }
+}
+
+#[derive(Debug, Section)]
+struct Custom {
+    #[env("SHOWN", default = "1")]
+    shown: Shown,
+    #[env("DEBUG_ONLY", default = "2")]
+    debug_only: DebugOnly,
+    #[env("TOKEN", default = "changeme")]
+    token: Secret<String>,
+    #[env("TOKENS", default = "a,b")]
+    tokens: Vec<Secret<String>>,
+}
+
+#[test]
+fn values_use_display_before_debug() {
+    let c = Custom::from_env(&Env::isolated()).unwrap();
+    let values: Vec<_> = c
+        .field_values()
+        .iter()
+        .map(|v| v.text().map(str::to_string))
+        .collect();
+    assert_eq!(
+        values,
+        [
+            Some("display-1".to_string()),
+            Some("DebugOnly(2)".to_string()),
+            Some("***".to_string()),
+            Some("***".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn a_secret_default_is_never_shown() {
+    let fields = Custom::fields();
+    assert_eq!(fields[2].default, Some("***"));
+    assert_eq!(fields[3].default, Some("***"));
+    assert_eq!(fields[0].default, Some("1"));
+    let all = format!("{fields:?}");
+    assert!(!all.contains("changeme") && !all.contains("a,b"), "{all}");
 }
 
 #[test]
@@ -508,6 +625,33 @@ dual! {
         assert!(many.fields.iter().all(|f| f.value.is_none()));
         assert_eq!(many.fields[1].source, ValueSource::WithEnv { name: "MANY_FLAG".into() });
         assert_eq!(many.fields[0].source, ValueSource::Default);
+    }
+
+    async fn a_later_read_keeps_the_load_time_report() {
+        let (loaf, report) = load(
+            jam()
+                .with_env("MANY_FLAG", "maybe")
+                .slice(Needs::<Many>::new("a")),
+        )
+        .await;
+        assert_eq!(report.section_errors().len(), 1);
+        let before = loaf.config_errors();
+        assert_eq!(before.len(), 3); // MANY_PORT, MANY_FLAG, MANY_KEY
+        // a lazy read fails again, and doesn't replace the load-time report
+        assert!(loaf.section::<Many>().is_err());
+        assert_eq!(loaf.config_errors(), before);
+        assert_eq!(loaf.sections()[0].declared_by, ["a"]);
+
+        // a section that loaded keeps its slice-default source too
+        let (loaf, _) = load(
+            jam()
+                .with_env("APP_DATABASE_URL", "x")
+                .slice(Needs::<Db>::with_defaults("db", |d| d.pool = 8)),
+        )
+        .await;
+        let _ = loaf.section::<Db>().unwrap();
+        let sections = loaf.sections();
+        assert_eq!(field(&sections[0], "pool").source, ValueSource::SliceDefault { slice: "db".into() });
     }
 
     async fn a_panicking_configure_is_listed_with_the_field_errors() {

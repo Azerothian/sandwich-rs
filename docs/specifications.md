@@ -389,8 +389,12 @@ most.
 - An empty value counts as unset.
 - A field without `#[env]` starts as `Default::default()`; only slice
   defaults and `Jam::configure` set it.
-- `alias = "OLD"` (repeatable) is another name for the variable, read when
-  the canonical `prefix + NAME` is unset, in the order given. Aliases are
+- `alias = "OLD"` (repeatable) is another name for the variable. Names are
+  looked up layer by layer (`Env::get_any`): every name in `with_env`, then
+  every name in the process environment, then in each `.env` file, and
+  within a layer the canonical `prefix + NAME` before the aliases, in the
+  order given. So an old name set in the process environment beats a new
+  name in a stale `.env`. Aliases are
   used as written (no prefix). The canonical name wins when both are set. A
   parse error names the variable that was used; a missing required
   variable names the canonical one and lists the aliases. `config::read_any`
@@ -400,7 +404,8 @@ most.
 `#[env]` field, in declaration order, with `section`, `field` (the Rust
 name), `variable` (canonical), `aliases`, `default` (the `default = ..`
 argument as text: a string literal's value, else the expression's tokens),
-`required`, `secret` (`EnvValue::SECRET`), `separator` (`Vec` fields),
+`required`, `secret` (`EnvValue::SECRET`; a secret's `default` is `***`,
+never the text), `separator` (`Vec` fields),
 `kind` (`ValueKind`: `Text`, `Bool`, `Int`, `Float`, `Time` for `Duration`,
 `List`, `Custom`; a `Secret<T>` or `Option<T>` has `T`'s kind) and `doc`
 (the field's doc comment, lines trimmed and joined with `\n`). Hand-written
@@ -440,9 +445,13 @@ quotes (literal, `$` kept), double quotes (escapes, `${VAR}`), `$VAR` /
 environment, then earlier lines of the same file, else empty. It never sees
 `with_env` values, and it sees the process environment even in an
 isolated jam: `dotenvy` gives no way to change that. A parse error is a
-`DotEnvError { file, line, variable, message }`, with the 1-based line and
-the variable when the text before `=` is a valid name. It never contains
-the line's text.
+`DotEnvError { file, line, variable, message }`. It never contains the
+line's text. The 1-based line is found by re-parsing growing prefixes of
+the file until one fails the same way, never by searching for the failing
+text (which could match inside an earlier multi-line value); it is left out
+for files over 10,000 lines. `variable` is set only when certain: the
+failing item's first line is a conventional name (`[A-Z_][A-Z0-9_]*`,
+optionally after `export`) and `=`, and parsing failed after the `=`.
 
 **Precedence**, lowest to highest:
 
@@ -507,6 +516,13 @@ section failed) and `source`, one `ValueSource` worked out per field:
 3. else `SliceDefault { slice }`, the last slice whose defaults changed the
    value;
 4. else `Default`.
+
+Steps 1 and 3 compare `field_values` before and after each closure, so a
+closure that sets a field to the value it already has isn't seen (the field
+keeps its lower source), and a section without `field_values` never reports
+`Code` or `SliceDefault`. A declared section's report from `load()` is
+kept: a later `Loaf::section` read of a section that failed at load doesn't
+replace it, so `config_errors()` still matches the `LoadReport`.
 
 `FieldReport::alias_in_use()` is the alias that supplied the value, if it
 wasn't the canonical name. For a failed section, `source` uses steps 2 and
@@ -1267,8 +1283,8 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/properties.rs` | Randomized, seeded invariants: the raw sort over 500 random DAGs and 500 random cycles; 150 random slice graphs per runtime flavour, checking load/failure partitioning, the cascade, crumb membership and order, reverse `SHUTDOWN`, that the lifecycle follows the crumbs, and that loading is deterministic |
 | `sandwich/tests/handlers.rs` | Handler parameters (§3.5) through `Registrar::handle`: every built-in parameter, a custom `FromCall`, typed closures, 8 parameters, a missing context or slice, a failing or panicking parameter, mixing `handle` with `on` |
 | `sandwich/tests/config.rs` | Config sections (§3.6): field defaults, parsing (`Duration`, `bool`, lists, `Option`), empty values, the precedence order (field default, slice defaults in input order, env, `Jam::configure`), caching, a missing or bad value failing every declaring slice and cascading, slices that don't declare it unaffected, lazy reads and their errors, panicking defaults, a panicking `from_env` / `parse_env` (value not shown) / `default` expression as load failures, slices dropped for a missing dependency adding no defaults, the `Section<T>` parameter, env isolation between 16 parallel jams, secrets hidden from `Debug` and errors |
-| `sandwich/tests/config_report.rs` | §3.6 round 2: aliases (canonical wins, order, apply over slice defaults, errors naming the alias used), derived `FieldInfo`s (aliases unprefixed, defaults as text, required, secret, separator, kind, doc), hand-written defaults, `check` reporting every bad field without secrets, `Env` layers and `source` (with_env > process > `.env`, first file wins, isolation keeps files, empty hides), the registry's sources (`Default`, `SliceDefault`, `Env`, `DotEnv`, `WithEnv`, `Code`, a set value equal to the default, a secret changed by code), lazy reads in the registry, a failed section listing every error once with no cascade, panicking report helpers, `env_names` / `unread_env_names` |
-| `sandwich/tests/dotenv.rs` | `.env` files (`dotenv` feature): quotes, escapes, comments, `export`, single-quoted `$`, `${VAR}` from earlier lines, BOM, first assignment wins, a bad line's error (file, line, variable, no value), missing vs optional files, process over file and `with_env` over both, the source in the registry, `Jam::for_testing` reading `.env.testing` and never `.env` |
+| `sandwich/tests/config_report.rs` | §3.6 round 2: aliases (canonical wins within a layer, layer order wins across layers including a process alias over a `.env` canonical name, order, apply over slice defaults, errors naming the alias used), `Display` before `Debug` in values, secret defaults shown as `***`, a lazy read keeping the load-time report, derived `FieldInfo`s (aliases unprefixed, defaults as text, required, secret, separator, kind, doc), hand-written defaults, `check` reporting every bad field without secrets, `Env` layers and `source` (with_env > process > `.env`, first file wins, isolation keeps files, empty hides), the registry's sources (`Default`, `SliceDefault`, `Env`, `DotEnv`, `WithEnv`, `Code`, a set value equal to the default, a secret changed by code), lazy reads in the registry, a failed section listing every error once with no cascade, panicking report helpers, `env_names` / `unread_env_names` |
+| `sandwich/tests/dotenv.rs` | `.env` files (`dotenv` feature): quotes, escapes, comments, `export`, single-quoted `$`, `${VAR}` from earlier lines, BOM, first assignment wins, a bad line's error (file, line, variable, no value), a bad line after a multi-line secret that contains its text, a variable named only when certain, missing vs optional files, process over file and `with_env` over both, the source in the registry, `Jam::for_testing` reading `.env.testing` and never `.env` |
 | `sandwich/tests/testing.rs` | The harness (§4.5): lifecycle order around the body, shutdown after a body panic (inside the future, or while building it) with the panic kept, every load failure listed, a failed start shutting down, `start_fails`, `load_fails`, a fresh app per run |
 | `sandwich-macros/tests/test_attr.rs` | `#[sandwich::test]` with a function or an expression jam, tokio arguments, `-> Result`, `#[should_panic]`; `#[slice(sections(..))]`; `#[derive(Section)]` with a prefix |
 | `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every parameter shape, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |

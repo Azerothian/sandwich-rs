@@ -59,10 +59,15 @@ cargo run -p sw-notes --example notes
   the tests in `sandwich/tests/config.rs` that pin these.
 - The env layers are `with_env` > process > `.env` files (first loaded
   wins). A `.env` error names the file and line, never the line's text.
-  `Jam::for_testing` reads `.env.testing` only, never `.env`. An alias is
-  read only when the canonical name is unset. `loaf.sections()` reports a
+  `Jam::for_testing` reads `.env.testing` only, never `.env`. Names are
+  looked up layer by layer (every name in `with_env`, then the process,
+  then `.env`), canonical before aliases within a layer. A secret's
+  default is reported as `***`. A `.env` error's line is found by
+  re-parsing, never by searching the file for its text, and names a
+  variable only when certain. `loaf.sections()` reports a
   field's source by whether a layer sets its name (not by comparing
-  values), shows secrets as `***`, and `loaf.config_errors()` lists every
+  values), shows secrets as `***`, keeps a declared section's load-time
+  report over a later lazy read, and `loaf.config_errors()` lists every
   bad field once. Report helpers never panic a load. `dotenvy` stays
   behind the `dotenv` feature, off by default. Keep the tests in
   `sandwich/tests/config_report.rs` and `sandwich/tests/dotenv.rs` that

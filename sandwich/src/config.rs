@@ -127,33 +127,75 @@ impl Env {
     /// [`ValueSource::Env`] or [`ValueSource::DotEnv`], or `None` when it is
     /// unset (as [`Env::get`] sees it).
     pub fn source(&self, name: &str) -> Option<ValueSource> {
-        let name_s = name.to_string();
-        self.lookup(name).map(|(_, layer)| match layer {
-            Layer::Override => ValueSource::WithEnv { name: name_s },
-            Layer::Process => ValueSource::Env { name: name_s },
-            Layer::File(path) => ValueSource::DotEnv {
-                file: path.to_path_buf(),
-                name: name_s,
-            },
+        self.source_any(&[name])
+    }
+
+    /// The first of `names` that is set, by layer: every name is tried in
+    /// the highest layer ([`Env::set`]) before any lower one (the process,
+    /// then `.env` files), and within a layer `names` are tried in order.
+    /// So an old name still set in the process environment beats a new name
+    /// in a stale `.env` file. A name whose highest layer holds an empty
+    /// value counts as unset in the layers below.
+    pub fn get_any<'n>(&self, names: &[&'n str]) -> Option<(&'n str, String)> {
+        self.lookup_any(names).map(|(name, value, _)| (name, value))
+    }
+
+    /// [`Env::source`] for [`Env::get_any`].
+    pub fn source_any(&self, names: &[&str]) -> Option<ValueSource> {
+        self.lookup_any(names).map(|(name, _, layer)| {
+            let name = name.to_string();
+            match layer {
+                Layer::Override => ValueSource::WithEnv { name },
+                Layer::Process => ValueSource::Env { name },
+                Layer::File(path) => ValueSource::DotEnv {
+                    file: path.to_path_buf(),
+                    name,
+                },
+            }
         })
     }
 
     fn lookup(&self, name: &str) -> Option<(String, Layer<'_>)> {
-        if self.removed.contains(name) {
-            return None;
+        self.lookup_any(&[name])
+            .map(|(_, value, layer)| (value, layer))
+    }
+
+    fn lookup_any<'n>(&self, names: &[&'n str]) -> Option<(&'n str, String, Layer<'_>)> {
+        // names already decided: hidden, or empty in a higher layer
+        let mut decided: Vec<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| self.removed.contains(*n))
+            .collect();
+        for layer in 0..2 + self.files.len() {
+            for &name in names {
+                if decided.contains(&name) {
+                    continue;
+                }
+                // None: not in this layer; Some(None): there but not Unicode
+                let hit: Option<Option<(String, Layer<'_>)>> = match layer {
+                    0 => self
+                        .overrides
+                        .get(name)
+                        .map(|v| Some((v.clone(), Layer::Override))),
+                    1 if self.isolated => None,
+                    1 => std::env::var_os(name)
+                        .map(|v| v.into_string().ok().map(|v| (v, Layer::Process))),
+                    i => {
+                        let f = &self.files[i - 2];
+                        f.vars
+                            .get(name)
+                            .map(|v| Some((v.clone(), Layer::File(f.path.as_path()))))
+                    }
+                };
+                match hit {
+                    None => {}
+                    Some(Some((v, l))) if !v.is_empty() => return Some((name, v, l)),
+                    Some(_) => decided.push(name),
+                }
+            }
         }
-        let found = if let Some(v) = self.overrides.get(name) {
-            Some((v.clone(), Layer::Override))
-        } else if let Some(v) = (!self.isolated).then(|| std::env::var_os(name)).flatten() {
-            v.into_string().ok().map(|v| (v, Layer::Process))
-        } else {
-            self.files.iter().find_map(|f| {
-                f.vars
-                    .get(name)
-                    .map(|v| (v.clone(), Layer::File(f.path.as_path())))
-            })
-        };
-        found.filter(|(v, _)| !v.is_empty())
+        None
     }
 
     /// Every variable name that has a value (as [`Env::get`] sees it), in
@@ -629,6 +671,7 @@ pub struct FieldInfo {
     /// deprecated names). The canonical name wins when both are set.
     pub aliases: &'static [&'static str],
     /// The default as display text (`default = ..` as written), if any.
+    /// A secret field's default is `***`, never the text.
     pub default: Option<&'static str>,
     /// The section fails without it: no default, not an `Option` or `Vec`.
     pub required: bool,
@@ -759,6 +802,14 @@ fn hash_of(text: &Option<String>) -> u64 {
 }
 
 /// Where a field's value came from.
+///
+/// The env sources are decided by whether a layer sets one of the field's
+/// names, so a variable equal to the default still counts. `Code` and
+/// `SliceDefault` are decided by comparing the field's value (as
+/// [`FromEnv::field_values`] shows it) before and after each closure, so a
+/// closure that sets a field to the value it already has isn't seen, and
+/// the field keeps its lower source. A section without `field_values`
+/// never reports them.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ValueSource {
@@ -844,6 +895,8 @@ pub struct SectionReport {
     /// Every problem reading it (empty when it was read).
     pub errors: Vec<SectionError>,
     pub(crate) type_id: TypeId,
+    /// Read by `load()`: a later lazy read never replaces it.
+    pub(crate) from_load: bool,
 }
 
 impl SectionReport {
@@ -957,10 +1010,11 @@ pub fn read<T: EnvValue>(
     }
 }
 
-/// The first of `names` that is set, and its value: the canonical name
-/// first, then aliases.
+/// The first of `names` that is set, and its value ([`Env::get_any`]):
+/// layer order wins (`with_env`, then the process, then `.env` files), and
+/// within a layer the canonical name comes before the aliases.
 pub fn first_set<'a>(env: &Env, names: &[&'a str]) -> Option<(&'a str, String)> {
-    names.iter().find_map(|n| env.get(n).map(|v| (*n, v)))
+    env.get_any(names)
 }
 
 /// [`read`] with aliases: the first of `names` that is set. A parse error
@@ -1227,6 +1281,7 @@ pub(crate) fn build_section(
         fields: Vec::new(),
         errors: Vec::new(),
         type_id: decl.type_id,
+        from_load: false,
     };
     match build_traced(decl, defaults, overrides, env, fields.len()) {
         Ok((value, values, slice_set, code_set)) => {
@@ -1282,7 +1337,8 @@ pub(crate) fn build_section(
 
 /// Where an env layer supplied one of the field's names, if any.
 fn env_source(env: &Env, info: &FieldInfo) -> Option<ValueSource> {
-    info.names().find_map(|n| env.source(n))
+    let names: Vec<&str> = info.names().collect();
+    env.source_any(&names)
 }
 
 type Traced = (AnyValue, Vec<FieldValue>, Vec<Option<String>>, Vec<bool>);
@@ -1336,7 +1392,9 @@ pub mod __private {
 
     /// Shows a field value with `Display`, else `Debug`, else nothing,
     /// picked at the derive's concrete type by autoref:
-    /// `(&&Show(&v)).__sandwich_show()`.
+    /// `(&&&Show(&v)).__sandwich_show()`. Method lookup tries receiver
+    /// types `&&&Show`, then `&&Show`, then `&Show`; each trait's method
+    /// takes `&self`, so `ViaDisplay` (on `&&Show`) is tried first.
     pub struct Show<'a, T: ?Sized>(pub &'a T);
 
     pub trait ViaDisplay {

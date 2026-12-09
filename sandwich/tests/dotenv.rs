@@ -113,6 +113,68 @@ fn a_bad_line_names_the_file_and_line_but_not_the_value() {
 }
 
 #[test]
+fn a_bad_line_after_a_multi_line_secret_is_located_exactly() {
+    let dir = scratch();
+    // the key's body contains both bad lines' text; the error must point
+    // at the real lines, not inside the key, and print none of it
+    let path = write(
+        &dir,
+        ".env",
+        "OK=1\n\
+         TLS_KEY=\"-----BEGIN KEY-----\n\
+         oops\n\
+         SECRET_PART=in value\n\
+         -----END KEY-----\"\n\
+         SECRET_PART=in value\n",
+    );
+    let err = Env::isolated().dotenv(&path).unwrap_err();
+    assert_eq!(
+        (err.line, err.variable.as_deref()),
+        (Some(6), Some("SECRET_PART"))
+    );
+    let text = format!("{err} {err:?}");
+    assert!(
+        !text.contains("in value") && !text.contains("BEGIN"),
+        "{text}"
+    );
+
+    let path = write(
+        &dir,
+        "b.env",
+        "TLS_KEY=\"-----BEGIN KEY-----\n\
+         oops\n\
+         -----END KEY-----\"\n\
+         \n\
+         oops\n",
+    );
+    let err = Env::isolated().dotenv(&path).unwrap_err();
+    assert_eq!((err.line, err.variable.as_deref()), (Some(5), None));
+    assert!(!err.to_string().contains("oops"), "{err}");
+}
+
+#[test]
+fn a_variable_is_named_only_when_certain() {
+    let dir = scratch();
+    // fails in the name: no variable
+    let path = write(&dir, "a.env", "A=1\nMII+abc=def\n");
+    let err = Env::isolated().dotenv(&path).unwrap_err();
+    assert_eq!((err.line, err.variable.as_deref()), (Some(2), None));
+    // not a conventional name (a stray piece of something): no variable
+    let path = write(&dir, "b.env", "A=1\nmiiQabc=x y\n");
+    let err = Env::isolated().dotenv(&path).unwrap_err();
+    assert_eq!((err.line, err.variable.as_deref()), (Some(2), None));
+    assert!(!err.to_string().contains("miiQabc"), "{err}");
+    // an unterminated quote runs to the end: the line it starts on
+    let path = write(&dir, "c.env", "A=1\nexport DB_PASSWORD=\"hunter2\nB=2\n");
+    let err = Env::isolated().dotenv(&path).unwrap_err();
+    assert_eq!(
+        (err.line, err.variable.as_deref()),
+        (Some(2), Some("DB_PASSWORD"))
+    );
+    assert!(!err.to_string().contains("hunter2"), "{err}");
+}
+
+#[test]
 fn a_missing_file_is_an_error_unless_optional() {
     let dir = scratch();
     let missing = dir.join("nope.env");
