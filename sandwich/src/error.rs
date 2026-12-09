@@ -3,6 +3,8 @@
 use std::fmt;
 use std::sync::Arc;
 
+use crate::config::SectionError;
+
 /// A shared error source. It lets the lifecycle hand the same error to
 /// `UNCAUGHT_ERROR` handlers and still return it.
 pub type Source = Arc<dyn std::error::Error + Send + Sync + 'static>;
@@ -47,6 +49,8 @@ pub enum Error {
     ContextMissing(&'static str),
     /// Loading failed (only a dependency cycle does that).
     Load(Arc<LoadError>),
+    /// A config section could not be read (see `Loaf::section`).
+    Section(SectionError),
     /// An error raised by slice code that is not attributed to an event yet.
     /// The engine turns it into [`Error::Handler`] when it leaves a handler.
     Custom(Source),
@@ -81,6 +85,9 @@ pub enum LoadError {
     /// `load()` was called outside a tokio runtime. This fails the whole
     /// `load()`.
     NoRuntime,
+    /// A config section the slice declared could not be read: a required
+    /// variable is unset, or a value doesn't parse.
+    Section { slice: String, error: SectionError },
 }
 
 /// A cycle found while sorting slices. Mirrors sandwich's `AdjacencyError`.
@@ -197,6 +204,7 @@ impl fmt::Display for Error {
                 write!(f, "`{event}` handler in slice `{slice}` was cancelled")
             }
             Error::Load(e) => write!(f, "{e}"),
+            Error::Section(e) => write!(f, "{e}"),
             Error::Custom(source) => write!(f, "{source}"),
         }
     }
@@ -231,6 +239,7 @@ impl fmt::Display for LoadError {
             LoadError::LoadHandler(e) => write!(f, "{e}"),
             LoadError::Cycle(c) => write!(f, "{c}"),
             LoadError::NoRuntime => f.write_str(NO_RUNTIME),
+            LoadError::Section { slice, error } => write!(f, "slice `{slice}`: {error}"),
         }
     }
 }
@@ -250,6 +259,7 @@ impl std::error::Error for Error {
         match self {
             Error::Handler { source, .. } | Error::Custom(source) => Some(&**source),
             Error::Load(e) => Some(&**e),
+            Error::Section(e) => Some(e),
             _ => None,
         }
     }
@@ -260,6 +270,7 @@ impl std::error::Error for LoadError {
         match self {
             LoadError::LoadHandler(e) => Some(e),
             LoadError::Cycle(c) => Some(c),
+            LoadError::Section { error, .. } => Some(error),
             _ => None,
         }
     }

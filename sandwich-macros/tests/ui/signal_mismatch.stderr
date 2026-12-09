@@ -6,7 +6,7 @@ error[E0277]: this method can't handle a `Signal<Order>`
    |
    = help: the trait `SignalHandler<S, Order, _>` is not implemented for fn item `fn(Arc<S>, Arc<String>) -> impl Future<Output = Result<(), sandwich::Error>> {S::placed}`
    = note: a `Signal<Order>` handler is `async fn(self: Arc<Self>, ..) -> Result<(), Error>`
-   = note: `..` is up to 8 of: `Ctx<Order>`, `Arc<Order>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<Order>`
+   = note: `..` is up to 8 of: `Ctx<Order>`, `Arc<Order>`, `Loaf`, `Context<T>`, `Section<T>`, `Dep<S>`, or a type implementing `FromCall<Order>`
 help: the trait `Handles<S, H, M>` is conditionally implemented for `Signal<A>`
   --> $WORKSPACE/sandwich/src/handler.rs
    |

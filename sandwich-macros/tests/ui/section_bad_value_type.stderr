@@ -1,0 +1,27 @@
+error[E0277]: `Level` can't be read from an environment variable
+ --> tests/ui/section_bad_value_type.rs:8:12
+  |
+8 |     level: Level,
+  |            ^^^^^ this config field's type
+  |
+help: the trait `EnvValue` is not implemented for `Level`
+ --> tests/ui/section_bad_value_type.rs:3:1
+  |
+3 | struct Level;
+  | ^^^^^^^^^^^^
+  = note: implement `sandwich::config::EnvValue` for `Level` (one `parse_env(&str)` function), or use a type that has it: String, bool, numbers, Duration, PathBuf, IP / socket addresses, Secret<T>
+  = help: the following other types implement trait `EnvValue`:
+            Duration
+            IpAddr
+            Ipv4Addr
+            Ipv6Addr
+            PathBuf
+            Secret<T>
+            String
+            bool
+          and $N others
+note: required by a bound in `sandwich::config::read`
+ --> $WORKSPACE/sandwich/src/config.rs
+  |
+  | pub fn read<T: EnvValue>(
+  |                ^^^^^^^^ required by this bound in `read`

@@ -141,6 +141,8 @@ impl<S: Slice> Registrar<S> {
     pub fn depends(&mut self, dep: impl Into<Dependency>) -> &mut Self;  // §5
     pub fn allow(&mut self, key: impl Key) -> &mut Self;                 // §6, applies to all slices
     pub fn ignore(&mut self, key: impl Key) -> &mut Self;                // §6, this slice only
+    pub fn section<T: FromEnv>(&mut self) -> &mut Self;                  // §3.6
+    pub fn section_defaults<T: FromEnv>(&mut self, f: impl Fn(&mut T)) -> &mut Self;  // §3.6
     pub fn slice(&self) -> &Arc<S>;
 }
 pub struct Ctx<A = ()> { pub loaf: Loaf, pub args: Arc<A> }
@@ -202,6 +204,7 @@ let config = cx.loaf.try_context::<AppConfig>()?;   // Arc<AppConfig>
   mutability (for example `Mutex<_>`).
 - Config that belongs to one slice is better passed to that slice's
   constructor (`Users::new(seed)`).
+- Config read from environment variables is a **config section** (§3.6).
 
 This is the counterpart of TS sandwich, where slices read the config through
 `loaf.jam`.
@@ -226,7 +229,7 @@ impl Greeter {
 **What it generates.** The `impl` block is kept as written (minus the
 macro's own attributes), plus an `impl sandwich::Slice` whose `name` returns
 the `name` argument and whose `register` calls, in order: `r.depends(..)` for
-each dependency, `r.allow(..)`, `r.ignore(..)`, one `r.handle(KEY,
+each dependency, `r.allow(..)`, `r.ignore(..)`, `r.section::<T>()`, one `r.handle(KEY,
 Self::method)` per `#[on]`, and finally each `#[register]` method. That is
 exactly the hand-written form, so the macro adds no runtime behaviour.
 
@@ -238,6 +241,7 @@ exactly the hand-written form, so the macro adds no runtime behaviour.
 | `depends(ITEM, ..)` | Repeatable. A string literal is `Dependency::name`; a path is a slice type, `Dependency::slice::<T>()`; a call chain starting with `on(..)`, `on_name(..)`, `rules()`, `one_of(..)`, `name(..)` or `slice::<T>()` is that `Dependency` builder; anything else must convert `Into<Dependency>`. |
 | `allow(KEY, ..)` | Repeatable. `Registrar::allow` (§6). |
 | `ignore(KEY, ..)` | Repeatable. `Registrar::ignore` (§6). |
+| `sections(TYPE, ..)` | Repeatable. `Registrar::section::<TYPE>()` (§3.6). |
 
 **Methods**
 
@@ -298,10 +302,11 @@ is a function `Fn(Arc<S>, P1, .., Pn[, prev]) -> impl Future`:
 | `Arc<A>` | the call's args | — |
 | `Loaf` | a handle to the engine (one level deeper, §7.6) | — |
 | `Context<T>` | `loaf.try_context::<T>()` (§3.3); derefs to `T` | `Error::ContextMissing` |
+| `Section<T>` | `loaf.section::<T>()` (§3.6); derefs to `T` | `Error::Section` |
 | `Dep<S>` | `loaf.get::<S>()`; derefs to `S` | `Error::SliceNotFound(type name)` |
 | any `T: FromCall<A>` | what `T::from_call(&loaf, &args)` returns | its own error |
 
-`Context<T>` and `Dep<S>` keep their inner `Arc` private (`as_arc()`,
+`Context<T>`, `Section<T>` and `Dep<S>` keep their inner `Arc` private (`as_arc()`,
 `into_arc()`), so `config.field` and `dep.0` reach the inner value.
 
 **Order of work per call.** Inside the handler's future, each parameter is
@@ -325,12 +330,110 @@ error[E0277]: this method can't handle a `Signal<Order>`
    |     async fn placed(self: Arc<Self>, name: Arc<String>) -> Result<(), Error> {
    |              ^^^^^^ its parameters or return type don't fit `Signal<Order>`
    = note: a `Signal<Order>` handler is `async fn(self: Arc<Self>, ..) -> Result<(), Error>`
-   = note: `..` is up to 8 of: `Ctx<Order>`, `Arc<Order>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<Order>`
+   = note: `..` is up to 8 of: `Ctx<Order>`, `Arc<Order>`, `Loaf`, `Context<T>`, `Section<T>`, `Dep<S>`, or a type implementing `FromCall<Order>`
 ```
 
 **Closures.** `handle` works with function items and with closures whose
 parameter types are written out. An untyped closure (`|me, cx| ..`) can't
 choose between the shapes; use `on` / `on_signal` for those.
+
+### 3.6 Config sections
+
+A **config section** is a type implementing `FromEnv`: a struct whose fields
+come from environment variables. `#[derive(Section)]` (the `macros` feature)
+writes the impl; it can also be written by hand.
+
+```rust
+#[derive(Debug, Clone, Section)]
+#[section(name = "http", prefix = "HTTP_")]   // both optional
+pub struct Http {
+    #[env("PORT", default = 8080)] pub port: u16,                 // HTTP_PORT
+    #[env("TIMEOUT", default = "30s")] pub timeout: Duration,
+    #[env("ORIGINS", separator = "|")] pub origins: Vec<String>,
+    #[env("PROXY")] pub proxy: Option<String>,
+    #[env("TOKEN")] pub token: Secret<String>,                    // required
+    pub retries: u32,                                             // not from the env
+}
+
+pub trait FromEnv: Send + Sync + 'static + Sized {
+    fn section_name() -> &'static str;                            // default: type_name
+    fn from_env(env: &Env) -> Result<Self, SectionError>;         // field defaults + env
+    fn apply_env(&mut self, env: &Env) -> Result<(), SectionError>; // only the variables that are set
+}
+```
+
+**Fields.** `#[env("NAME", default = .., separator = "..")]`:
+
+- The variable is `prefix + NAME`. Its value is parsed with
+  `config::EnvValue`, implemented for `String`, `bool` (`true/false`,
+  `1/0`, `yes/no`, `on/off`, any case), the integer and float types,
+  `char`, `PathBuf`, IP and socket addresses, `Duration` and `Secret<T>`.
+  Apps implement `EnvValue` for their own types. A type without it is a
+  compile error naming the field's type.
+- `Duration` is whole seconds (`30`) or a whole number with one unit: `ms`,
+  `s`, `m`, `h` or `d` (`500ms`, `5m`). No other format is accepted.
+- `Option<T>`: unset is `None`. `Vec<T>`: split on `separator` (default
+  `,`), items trimmed, empty items skipped; unset is an empty `Vec`.
+  `separator` on any other field is a compile error.
+- `default = "literal"` is parsed exactly like the variable would be;
+  `default = EXPR` (not a string literal) is an expression of the field's
+  type. A field with no `default` that is not an `Option` or `Vec` is
+  **required**: unset is an error.
+- An empty value counts as unset.
+- A field without `#[env]` starts as `Default::default()`; only slice
+  defaults and `Jam::configure` set it.
+
+**The environment.** Each `Jam` has an `Env`: the process environment,
+overlaid with `Jam::with_env(name, value)` / `with_envs([..])` values, minus
+`Jam::without_env(name)`; `Jam::isolated_env()` drops the process
+environment. The process environment is never written. Tests set variables
+on their own jam, so tests running in parallel can't see each other's
+values. `Env`'s `Debug` lists override names only.
+
+**Precedence**, lowest to highest:
+
+1. the field's `default`;
+2. the defaults of each slice that declared the section
+   (`Registrar::section_defaults`), in slice input order;
+3. the environment variable, if set;
+4. the app's `Jam::configure::<T>(|t| ..)` closures, in call order.
+
+The engine runs `from_env`, then each slice's defaults, then `apply_env`
+again (so the environment beats the slice defaults), then the app's
+closures. A required variable must therefore be in the environment even if
+a slice default sets it.
+
+**When sections are read.** Sections declared with `Registrar::section` /
+`section_defaults` (or `#[slice(sections(..))]`) are read once in
+`load()`, after the first requirement cascade and before the `LOAD`
+handlers (§4.1), in first-declared order, and cached. Only slices still
+loaded at that point take part: a slice already dropped for a missing
+dependency adds no defaults and is not failed for the section. Sections are
+read before `LOAD` so `LOAD` handlers can use them, so a slice that later
+fails in `LOAD` has already added its defaults. If one can't be read, **every
+slice that declared it** fails with `LoadError::Section { slice, error }`,
+and the cascade fails slices that require them. Slices that did not declare
+it are not affected. A section nobody declared is read the first time
+`Loaf::section::<T>()` (or a `Section<T>` parameter) asks for it, with no
+slice defaults, and cached; failure is `Err(Error::Section(error))`. A
+declared section that failed at load is not cached, so a later
+`Loaf::section::<T>()` reads it again the lazy way, from the environment
+and `Jam::configure` only, without the slices' defaults.
+
+**Panics.** Reading a section never panics. A panic in the section's reader
+(`from_env` / `apply_env`, a field's `EnvValue::parse_env`, or a
+`default = ..` expression) is a `SectionError` saying the reader panicked,
+**without** the panic's message, which may hold the value. A panic in a
+slice's defaults or a `configure` closure is a `SectionError` that includes
+the message.
+
+**Errors.** `SectionError { section, variable: Option<String>, message }`
+names the section and the variable. A value that doesn't parse is quoted in
+the message, except a `Secret<T>`'s (or any `EnvValue` with `SECRET =
+true`), which is never included.
+
+**Secrets.** `Secret<T>`'s `Debug` and `Display` print `***`; read it with
+`expose()`. A section can derive `Debug` normally.
 
 ---
 
@@ -357,11 +460,15 @@ in this order:
    - `register` runs. A registration error or a panic fails the slice.
    - Key types are checked and bound (§2.3). A conflict fails the slice with
      `EventTypeMismatch`.
+
 2. **Resolve typed dependencies.** Each `Dependency::slice::<S>()` becomes the
    name of the first built slice of type `S`. If there is none, it becomes
    `S`'s type name, which then counts as missing.
 3. **Normalise** each slice's dependencies (§5.2).
-4. **Cascade** the requirement checks (§5.4).
+4. **Cascade** the requirement checks (§5.4). Then the config sections the
+   remaining slices declared are read (§3.6); a section that can't be read
+   fails every remaining slice that declared it with `LoadError::Section`,
+   and the cascade runs again.
 5. **Allow.** Every surviving slice's `allow` keys are added to the allow
    list.
 6. **Expose.** Surviving slices become visible to `Loaf::get`, so `LOAD`
@@ -418,12 +525,58 @@ returns the chain's result and does not route errors to `UNCAUGHT_ERROR`.
 | `register` panics | That slice goes into `failures` (`LoadError::RegisterPanicked`). |
 | Missing required, typed or `oneOf` dependency | That slice goes into `failures`, and slices that need it cascade. |
 | `LOAD` handler fails or panics | That slice goes into `failures` (`LoadError::LoadHandler`), with a cascade. |
+| A declared config section can't be read | Each slice that declared it goes into `failures` (`LoadError::Section`), with a cascade. |
 | Dependency cycle | `load()` returns `Err(LoadError::Cycle)`. |
 | `initialize` or `ready` handler fails | `UNCAUGHT_ERROR` runs, then `Err` is returned. |
 | Error from a handler in a user `execute` or `emit` | `Err(Error::Handler { event, slice, source })`. It is not routed anywhere. |
 | A handler panics (in any chain) | `UNHANDLED_REJECTION` runs, then `Err(Error::HandlerPanicked)` is returned. |
 
 `load()` never panics because of one bad slice.
+
+### 4.5 Test harness (`testing` feature)
+
+`sandwich::testing` gives each test a fresh app built from the app's own
+`fn configure() -> Jam`:
+
+```rust
+pub async fn run<F, Fut, T>(jam: Jam, body: F) -> T
+    where F: FnOnce(Loaf) -> Fut, Fut: Future<Output = T> + Send + 'static, T: Send + 'static;
+pub async fn load(jam: Jam) -> Loaf;                       // panics listing every failure
+pub async fn start_fails(jam: Jam) -> Error;               // start must fail
+pub async fn load_fails(jam: Jam) -> Vec<SliceFailure>;    // a slice must fail to load
+pub fn describe_failures(name: &str, report: &LoadReport) -> String;
+```
+
+`run`:
+
+1. loads the jam; `Err` or any `LoadReport` failure panics, listing **every**
+   failed slice and its error, one per line, and the body does not run;
+2. starts it; on error it shuts down, then panics with the start error;
+3. runs `body(loaf)` as its own tokio task;
+4. **always** shuts down, then returns the body's value. If the body
+   panicked, the panic is raised again after the shutdown, with its original
+   payload (so `#[should_panic(expected = ..)]` works). A shutdown error
+   after a normal body fails the test; after a panic it is printed to
+   stderr.
+
+`start_fails` loads (every slice must load), starts, always shuts down, and
+returns the start error, panicking if start succeeded. `load_fails` returns
+the failures, panicking if every slice loaded.
+
+With `macros` too, `#[sandwich::test(jam = configure)]` on
+`async fn name(loaf: Loaf) [-> R]` expands to a `#[tokio::test]` (every
+argument other than `jam` is passed on to it) whose body is
+`testing::run(jam, inner).await`, where `inner` is the test's own body as an
+`async fn` with the same parameter and return type. `jam = path` calls the
+function for each test; any other expression is used as is. The test crate
+needs tokio with its `macros` feature. A generic test function or one with
+a `where` clause is a compile error. `jam = path` always calls the path, so
+it must name a function.
+
+**Not covered.** If the future `run` returns is dropped (for example by a
+`tokio::time::timeout` around it), the body task is aborted but shutdown
+does not run. A body that never finishes keeps the test waiting; put a
+timeout inside the body if it can hang.
 
 ---
 
@@ -686,6 +839,7 @@ slices; `Error` covers everything at runtime. Both are `Clone`, `Send`,
 | `LoadHandler(Error)` | The slice's `LOAD` handler failed or panicked | the inner error |
 | `Cycle(CycleError)` | The dependency graph has a cycle; this fails the whole `load()` | `Graph has a cycle. Topological sorting is not possible. …` |
 | `NoRuntime` | `load()` was called outside a tokio runtime; this fails the whole `load()` | `sandwich must be called from inside a tokio runtime …` |
+| `Section { slice, error }` | A config section the slice declared can't be read (§3.6) | ``slice `s`: config section `X`: `VAR` …`` |
 
 ### 8.2 `Error` (runtime)
 
@@ -701,6 +855,7 @@ slices; `Error` covers everything at runtime. Both are `Clone`, `Send`,
 | `NotReady(what)` | A slice resource isn't available (for example a DB before connect or after close) |
 | `ContextMissing(type_name)` | `Loaf::try_context::<T>()` found no `T` on the `Jam` (§3.3) |
 | `Load(Arc<LoadError>)` | A `LoadError` converted with `?` (`From<LoadError> for Error`) |
+| `Section(SectionError)` | `Loaf::section::<T>()` or a `Section<T>` parameter couldn't read a section nobody declared (§3.6) |
 | `Custom(source)` | An error from slice code that is not yet attributed |
 
 The `Display` strings for the missing-dependency and cycle errors match
@@ -761,7 +916,8 @@ warning.
   stress test runs 200 concurrent `execute` calls.
 - The `sandwich` crate depends only on **tokio** (`rt`). The optional
   `macros` feature adds the `sandwich-macros` proc-macro crate (`syn`,
-  `quote`, `proc-macro2`, compile time only).
+  `quote`, `proc-macro2`, compile time only). The optional `testing`
+  feature (§4.5) adds no dependencies.
 
 ---
 
@@ -775,8 +931,14 @@ pub use {Event, Signal, Key, events, Slice, Registrar, Ctx, Dependency, Dependen
 pub mod deps;   // normalise, check_required, check_normalised, sort_by_dependency_info, Normalised
 pub mod graph;  // TopologicalGraph, GraphError, AdjacencyError
 pub use {FromCall, Context, Dep, Handles, SignalHandler, EventHandler};  // §3.5
+pub mod config;  // §3.6: EnvValue, parse_duration, read, read_list, parse, parse_list
+pub use config::{Env, FromEnv, Secret, Section, SectionError};             // §3.6
 #[cfg(feature = "macros")]
-pub use sandwich_macros::slice;  // §3.4
+pub use sandwich_macros::{slice, Section};  // §3.4, §3.6 (the derive)
+#[cfg(feature = "testing")]
+pub mod testing;  // §4.5: run, load, start_fails, load_fails, describe_failures
+#[cfg(all(feature = "macros", feature = "testing"))]
+pub use sandwich_macros::test;  // §4.5
 
 impl Jam {
     fn new(name) -> Self;                         fn name(&self) -> &str;
@@ -785,6 +947,11 @@ impl Jam {
     fn restrict(self, impl Key) -> Self;          fn unrestrict(self, impl Key) -> Self;
     fn context<T: Send + Sync + 'static>(self, T) -> Self;
     fn context_arc<T: Send + Sync + 'static>(self, Arc<T>) -> Self;
+    // config sections (§3.6)
+    fn with_env(self, name, value) -> Self;       fn with_envs(self, [(name, value)]) -> Self;
+    fn without_env(self, name) -> Self;           fn isolated_env(self) -> Self;
+    fn env(self, Env) -> Self;
+    fn configure<T: FromEnv>(self, f: impl Fn(&mut T)) -> Self;
     async fn load(self) -> Result<(Loaf, LoadReport), LoadError>;
 }
 
@@ -814,6 +981,8 @@ impl Loaf {
     fn get_named<S: Slice>(&self, name: &str) -> Option<Arc<S>>;    // None if missing or another type
     fn context<T>(&self) -> Option<Arc<T>>;                         // app value from Jam::context
     fn try_context<T>(&self) -> Result<Arc<T>, Error>;              // Err(ContextMissing)
+    fn section<T: FromEnv>(&self) -> Result<Arc<T>, Error>;         // §3.6, Err(Section)
+    fn env(&self) -> &Env;
     fn crumbs(&self) -> BTreeMap<&'static str, Vec<String>>;
     fn crumb(&self, impl Key) -> Option<Vec<String>>;
     fn crumb_by_name(&self, &str) -> Option<Vec<String>>;
@@ -983,8 +1152,12 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/context.rs` | App context (§3.3): reading it from `LOAD` and lifecycle handlers, missing values, replacement, shared `Arc`s; cross-slice `get` / `get_named`, including from `LOAD` and for failed slices |
 | `sandwich/tests/properties.rs` | Randomized, seeded invariants: the raw sort over 500 random DAGs and 500 random cycles; 150 random slice graphs per runtime flavour, checking load/failure partitioning, the cascade, crumb membership and order, reverse `SHUTDOWN`, that the lifecycle follows the crumbs, and that loading is deterministic |
 | `sandwich/tests/handlers.rs` | Handler parameters (§3.5) through `Registrar::handle`: every built-in parameter, a custom `FromCall`, typed closures, 8 parameters, a missing context or slice, a failing or panicking parameter, mixing `handle` with `on` |
+| `sandwich/tests/config.rs` | Config sections (§3.6): field defaults, parsing (`Duration`, `bool`, lists, `Option`), empty values, the precedence order (field default, slice defaults in input order, env, `Jam::configure`), caching, a missing or bad value failing every declaring slice and cascading, slices that don't declare it unaffected, lazy reads and their errors, panicking defaults, a panicking `from_env` / `parse_env` (value not shown) / `default` expression as load failures, slices dropped for a missing dependency adding no defaults, the `Section<T>` parameter, env isolation between 16 parallel jams, secrets hidden from `Debug` and errors |
+| `sandwich/tests/testing.rs` | The harness (§4.5): lifecycle order around the body, shutdown after a body panic (inside the future, or while building it) with the panic kept, every load failure listed, a failed start shutting down, `start_fails`, `load_fails`, a fresh app per run |
+| `sandwich-macros/tests/test_attr.rs` | `#[sandwich::test]` with a function or an expression jam, tokio arguments, `-> Result`, `#[should_panic]`; `#[slice(sections(..))]`; `#[derive(Section)]` with a prefix |
 | `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every parameter shape, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |
-| `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4, including the compiler's key/handler mismatch messages |
+| `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4, including the compiler's key/handler mismatch messages; bad `#[derive(Section)]` and `#[sandwich::test]` arguments, and a field type without `EnvValue` |
+| `sandwich/examples/settings.rs` | Its own tests (`cargo test --example settings`): the example's config through `#[sandwich::test]` |
 | `sandwich/tests/stability.rs` | Auto traits and `Send` futures, cancellation (dropped `execute` and `all` futures clean up), concurrent `push` / `lock` / `clear` / `execute` without deadlock, a 2,000-handler chain, nesting just under `MAX_DEPTH`, nested error attribution, early stop in `condition`, `emit_all` error order, panics in `LOAD` and in handlers, repeated lifecycles |
 | `slices/sw-notes/tests/notes.rs` | §11.3–11.4: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
 

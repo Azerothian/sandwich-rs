@@ -1,0 +1,29 @@
+error: unknown argument: expected `name = ".."` or `prefix = ".."`
+ --> tests/ui/section_bad_args.rs:4:11
+  |
+4 | #[section(title = "x")]
+  |           ^^^^^
+
+error: `separator` is only for `Vec<T>` fields
+ --> tests/ui/section_bad_args.rs:6:33
+  |
+6 |     #[env("A_PORT", separator = "|")]
+  |                                 ^^^
+
+error: unknown argument: expected `default = ..` or `separator = ".."`
+ --> tests/ui/section_bad_args.rs:8:21
+  |
+8 |     #[env("A_NAME", fallback = "x")]
+  |                     ^^^^^^^^
+
+error: expected the variable name first: `#[env("NAME", default = ..)]`
+  --> tests/ui/section_bad_args.rs:10:11
+   |
+10 |     #[env(default = 1)]
+   |           ^^^^^^^
+
+error: #[derive(Section)] goes on a struct with named fields
+  --> tests/ui/section_bad_args.rs:15:8
+   |
+15 | struct B(u32);
+   |        ^

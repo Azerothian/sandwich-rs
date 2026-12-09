@@ -33,6 +33,8 @@
 //!     `name(..)` or `slice::<T>()` is a `Dependency` builder;
 //!   - anything else must convert into a `Dependency`.
 //! - `allow(KEY, ..)` / `ignore(KEY, ..)` (repeatable): crumb rules.
+//! - `sections(Type, ..)` (repeatable): config sections the slice needs,
+//!   each `r.section::<Type>()`.
 //!
 //! # Methods
 //!
@@ -49,6 +51,12 @@
 //!
 //! The generated code names the engine as `::sandwich`, so the crate must be
 //! a dependency under that name.
+//!
+//! The crate also has `#[derive(Section)]` (see [`macro@Section`]) for
+//! config sections, and `#[sandwich::test]` (see [`macro@test`]) for tests.
+
+mod section;
+mod test_attr;
 
 use proc_macro::TokenStream;
 use proc_macro2::{Span, TokenStream as TokenStream2};
@@ -58,6 +66,91 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 use syn::{Error, Expr, FnArg, ImplItem, ItemImpl, ReceiverKind, Signature, Token, Type};
+
+/// Derive `sandwich::FromEnv` for a struct of config values read from
+/// environment variables.
+///
+/// ```ignore
+/// use std::time::Duration;
+/// use sandwich::{Secret, Section};
+///
+/// #[derive(Debug, Clone, Section)]
+/// #[section(name = "http", prefix = "HTTP_")]
+/// pub struct Http {
+///     #[env("PORT", default = 8080)]            // HTTP_PORT, an expression of the field type
+///     pub port: u16,
+///     #[env("TIMEOUT", default = "30s")]        // a string is parsed like the variable
+///     pub timeout: Duration,
+///     #[env("ORIGINS", separator = "|")]        // a Vec: split, empty when unset
+///     pub origins: Vec<String>,
+///     #[env("PROXY")]                           // an Option: None when unset
+///     pub proxy: Option<String>,
+///     #[env("TOKEN")]                           // required: unset is an error
+///     pub token: Secret<String>,
+///     pub retries: u32,                         // no #[env]: Default::default()
+/// }
+/// ```
+///
+/// # Struct attribute `#[section(..)]` (optional)
+///
+/// - `name = "x"`: the name errors use (default: the struct name).
+/// - `prefix = "X_"`: put in front of every variable name.
+///
+/// # Field attribute `#[env("NAME", ..)]`
+///
+/// - `default = EXPR`: the value when the variable is unset. A string
+///   literal is parsed like the variable would be (so `"30s"` works for a
+///   `Duration`, `"a,b"` for a `Vec`); anything else is an expression of the
+///   field's type.
+/// - `separator = "|"`: for a `Vec<T>` field, the item separator (default
+///   `,`).
+///
+/// A field without `default` is required unless it is an `Option<T>` (unset
+/// is `None`) or a `Vec<T>` (unset is empty). Each value is parsed with
+/// `sandwich::config::EnvValue`; `Secret<T>` hides the value from `Debug`
+/// and from errors. A field without `#[env]` starts as `Default::default()`
+/// and is left to slice defaults and `Jam::configure`.
+#[proc_macro_derive(Section, attributes(section, env))]
+pub fn derive_section(input: TokenStream) -> TokenStream {
+    match section::expand(input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
+
+/// Run an async test against a fresh app built from a jam, with
+/// `sandwich::testing::run`: load (failing the test if a slice didn't load),
+/// start, run the body, and always shut down, even after a panic.
+///
+/// ```ignore
+/// fn configure() -> Jam {
+///     Jam::new("test").isolated_env().slice(Inventory::new(5))
+/// }
+///
+/// #[sandwich::test(jam = configure)]
+/// async fn sells_stock(loaf: Loaf) {
+///     assert!(loaf.get::<Inventory>().is_some());
+/// }
+///
+/// #[sandwich::test(jam = configure().with_env("STOCK", "0"), flavor = "multi_thread")]
+/// async fn empty_stock(loaf: Loaf) -> Result<(), Error> { Ok(()) }
+/// ```
+///
+/// `jam = ..` is a function path (`configure`, `crate::setup::jam`), which
+/// is **called** for each test and must return a `Jam`, or any other
+/// expression of type `Jam` (`configure().with_env(..)`), used as is. A path
+/// to a `Jam` value doesn't work: it would be called too. The test function
+/// can't be generic. Every other argument is passed on to
+/// `#[tokio::test]`, so the test crate needs tokio with its `macros`
+/// feature. The function takes one `Loaf` parameter and may return a value
+/// (`Result<(), E>` for `?`).
+#[proc_macro_attribute]
+pub fn test(args: TokenStream, input: TokenStream) -> TokenStream {
+    match test_attr::expand(args.into(), input.into()) {
+        Ok(tokens) => tokens.into(),
+        Err(e) => e.to_compile_error().into(),
+    }
+}
 
 /// See the [crate docs](crate).
 #[proc_macro_attribute]
@@ -74,6 +167,7 @@ struct Args {
     depends: Vec<Expr>,
     allow: Vec<Expr>,
     ignore: Vec<Expr>,
+    sections: Vec<Type>,
 }
 
 fn list(meta: &ParseNestedMeta) -> syn::Result<Vec<Expr>> {
@@ -98,9 +192,15 @@ fn parse_args(tokens: TokenStream2) -> syn::Result<Args> {
             args.allow.extend(list(&meta)?);
         } else if meta.path.is_ident("ignore") {
             args.ignore.extend(list(&meta)?);
+        } else if meta.path.is_ident("sections") {
+            let content;
+            syn::parenthesized!(content in meta.input);
+            args.sections
+                .extend(Punctuated::<Type, Token![,]>::parse_terminated(&content)?);
         } else {
             return Err(meta.error(
-                "unknown argument: expected `name = ..`, `depends(..)`, `allow(..)` or `ignore(..)`",
+                "unknown argument: expected `name = ..`, `depends(..)`, `allow(..)`, \
+                 `ignore(..)` or `sections(..)`",
             ));
         }
         Ok(())
@@ -346,6 +446,7 @@ fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> 
     let deps = args.depends.into_iter().map(dependency);
     let allow = args.allow;
     let ignore = args.ignore;
+    let sections = args.sections;
     let self_ty = &imp.self_ty;
     let (impl_generics, _, where_clause) = imp.generics.split_for_impl();
 
@@ -365,6 +466,7 @@ fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> 
                 #( r.depends(#deps); )*
                 #( r.allow(#allow); )*
                 #( r.ignore(#ignore); )*
+                #( r.section::<#sections>(); )*
                 #( #handlers )*
                 #( #extras )*
             }

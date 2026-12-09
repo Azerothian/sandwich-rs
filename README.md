@@ -23,7 +23,7 @@ upstream's v2 rewrite). The Rust tests port that commit's jest suites.
 | Crate | What it is |
 | --- | --- |
 | [`sandwich`](sandwich) | The engine: `Jam`, `Loaf`, `Slice`, `Event<T, A>`, `Signal<A>`, dependencies. Runs every handler as a tokio task; `all` / `emit_all` run them in parallel. |
-| [`sandwich-macros`](sandwich-macros) | The `#[slice]` attribute macro, re-exported as `sandwich::slice` with the `macros` feature (off by default). |
+| [`sandwich-macros`](sandwich-macros) | The `#[slice]` attribute macro and `#[derive(Section)]`, re-exported from `sandwich` with the `macros` feature (off by default), and `#[sandwich::test]` with `macros` + `testing`. |
 | [`slices/sw-module1..3`](slices) | The README "complex example" slices. |
 | [`slices/sw-sea-orm`](slices/sw-sea-orm) | A slice that owns a SeaORM connection. Other slices add entities through the `sea-orm:schema` waterfall. |
 | [`slices/sw-notes`](slices/sw-notes) | An app slice on top of `sw-sea-orm`, plus `examples/notes.rs`. |
@@ -105,12 +105,33 @@ atomics. To reach another slice, take a `Dep<OtherSlice>` parameter (or call
 parameter type. Wrap foreign errors with `.handler_err()?`
 (`sandwich::ResultExt`).
 
+Settings from environment variables go in a **config section**, a
+`#[derive(Section)]` struct with `#[env("NAME", default = ..)]` fields. A slice
+declares it (`#[slice(.., sections(Http))]`), so a missing or bad value fails
+that slice in the `LoadReport` instead of panicking. Handlers take a
+`Section<Http>` parameter. Precedence, lowest first: field default, slice
+defaults, the variable, then the app's `Jam::configure::<Http>(..)`. Tests
+set variables with `Jam::with_env` instead of touching the process
+environment ([guide §9.4](docs/guide.md#94-config-from-the-environment)).
+
+For tests, the `testing` feature builds a fresh app per test from your
+`fn configure() -> Jam` and always shuts it down, even when the test panics:
+
+```rust
+#[sandwich::test(jam = configure)]
+async fn checkout_works(loaf: Loaf) { /* ... */ }
+```
+
+See [guide §14](docs/guide.md#14-testing-slices).
+
 ## Running the examples
 
 ```sh
 cargo run -p sandwich --example basic     # a slice written by hand
 cargo run -p sandwich --example complex
 cargo run -p sandwich --example app       # cross-slice access + app config
+cargo run -p sandwich --example settings --features macros   # config sections
+cargo test -p sandwich --example settings --features macros,testing   # ... and its tests
 cargo run -p sw-notes --example notes     # builds sqlx; not in default-members
 ```
 
