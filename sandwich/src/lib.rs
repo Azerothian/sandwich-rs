@@ -36,6 +36,8 @@
 mod chains;
 pub mod config;
 pub mod deps;
+#[cfg(feature = "dotenv")]
+mod dotenv;
 mod error;
 mod event;
 pub mod graph;

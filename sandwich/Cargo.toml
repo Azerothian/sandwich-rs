@@ -14,6 +14,9 @@ macros = ["dep:sandwich-macros"]
 # `sandwich::testing`: a fresh app per test that always shuts down, plus
 # `#[sandwich::test]` when `macros` is on too. No extra dependencies.
 testing = []
+# `.env` files: `Jam::dotenv`, `Env::dotenv` (and `Jam::for_testing` with
+# `testing`). Pulls in `dotenvy`.
+dotenv = ["dep:dotenvy"]
 
 [dependencies]
 # Handlers run as tokio tasks: `all` / `emit_all` run them in parallel, and a
@@ -22,6 +25,9 @@ testing = []
 tokio = { workspace = true, features = ["rt"] }
 # The proc-macro crate behind the `macros` feature.
 sandwich-macros = { workspace = true, optional = true }
+# `.env` parsing behind the `dotenv` feature: quotes, escapes, `${VAR}`,
+# `export`, multi-line values, as other `.env` loaders read them.
+dotenvy = { version = "0.15", optional = true }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "macros", "rt-multi-thread", "test-util"] }

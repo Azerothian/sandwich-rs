@@ -94,7 +94,7 @@ use syn::{Error, Expr, FnArg, ImplItem, ItemImpl, ReceiverKind, Signature, Token
 /// # Struct attribute `#[section(..)]` (optional)
 ///
 /// - `name = "x"`: the name errors use (default: the struct name).
-/// - `prefix = "X_"`: put in front of every variable name.
+/// - `prefix = "X_"`: put in front of every variable name (not aliases).
 ///
 /// # Field attribute `#[env("NAME", ..)]`
 ///
@@ -104,6 +104,15 @@ use syn::{Error, Expr, FnArg, ImplItem, ItemImpl, ReceiverKind, Signature, Token
 ///   field's type.
 /// - `separator = "|"`: for a `Vec<T>` field, the item separator (default
 ///   `,`).
+/// - `alias = "OLD_NAME"` (repeatable): another variable to read when the
+///   canonical one is unset, in order. Used as written (no prefix). The
+///   canonical name wins when both are set.
+///
+/// The derive also writes `FromEnv::fields` (a `FieldInfo` per `#[env]`
+/// field: variable, aliases, default as text, required, secret, separator,
+/// kind, doc comment), `field_values` (each value as text, secrets as
+/// `***`) and `check` (every field's error, not only the first), which
+/// `Loaf::sections` and `Loaf::config_errors` use.
 ///
 /// A field without `default` is required unless it is an `Option<T>` (unset
 /// is `None`) or a `Vec<T>` (unset is empty). Each value is parsed with

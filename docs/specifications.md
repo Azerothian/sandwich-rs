@@ -359,10 +359,17 @@ pub trait FromEnv: Send + Sync + 'static + Sized {
     fn section_name() -> &'static str;                            // default: type_name
     fn from_env(env: &Env) -> Result<Self, SectionError>;         // field defaults + env
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError>; // only the variables that are set
+    fn fields() -> &'static [FieldInfo];                          // default: none
+    fn field_values(&self) -> Vec<FieldValue>;                    // default: none
+    fn check(env: &Env) -> Vec<SectionError>;                     // default: from_env's error
 }
 ```
 
-**Fields.** `#[env("NAME", default = .., separator = "..")]`:
+The last three have defaults, so a hand-written impl with only the first
+three still compiles; it just has no fields in reports and one error at
+most.
+
+**Fields.** `#[env("NAME", default = .., separator = "..", alias = "..")]`:
 
 - The variable is `prefix + NAME`. Its value is parsed with
   `config::EnvValue`, implemented for `String`, `bool` (`true/false`,
@@ -382,20 +389,77 @@ pub trait FromEnv: Send + Sync + 'static + Sized {
 - An empty value counts as unset.
 - A field without `#[env]` starts as `Default::default()`; only slice
   defaults and `Jam::configure` set it.
+- `alias = "OLD"` (repeatable) is another name for the variable. Names are
+  looked up layer by layer (`Env::get_any`): every name in `with_env`, then
+  every name in the process environment, then in each `.env` file, and
+  within a layer the canonical `prefix + NAME` before the aliases, in the
+  order given. So an old name set in the process environment beats a new
+  name in a stale `.env`. Aliases are
+  used as written (no prefix). The canonical name wins when both are set. A
+  parse error names the variable that was used; a missing required
+  variable names the canonical one and lists the aliases. `config::read_any`
+  / `read_list_any` / `missing_any` do the same for hand-written impls.
 
-**The environment.** Each `Jam` has an `Env`: the process environment,
-overlaid with `Jam::with_env(name, value)` / `with_envs([..])` values, minus
-`Jam::without_env(name)`; `Jam::isolated_env()` drops the process
-environment. The process environment is never written. Tests set variables
-on their own jam, so tests running in parallel can't see each other's
-values. `Env`'s `Debug` lists override names only.
+**Field metadata.** The derive writes `fields()`: one `FieldInfo` per
+`#[env]` field, in declaration order, with `section`, `field` (the Rust
+name), `variable` (canonical), `aliases`, `default` (the `default = ..`
+argument as text: a string literal's value, else the expression's tokens),
+`required`, `secret` (`EnvValue::SECRET`; a secret's `default` is `***`,
+never the text), `separator` (`Vec` fields),
+`kind` (`ValueKind`: `Text`, `Bool`, `Int`, `Float`, `Time` for `Duration`,
+`List`, `Custom`; a `Secret<T>` or `Option<T>` has `T`'s kind) and `doc`
+(the field's doc comment, lines trimmed and joined with `\n`). Hand-written
+impls build them in a `const` with `FieldInfo::new(..)` and the `with_*`
+methods. `field_values()` gives the current value of each field as a
+`FieldValue`: the text from `EnvValue::to_env` (else `Display`, else
+`Debug`), with a `Vec` joined by its separator and an unset `Option` or an
+empty `Vec` as `None`. A secret keeps only `***` and a private hash, so the
+engine can see a change without storing the value. `check()` reads every
+field on its own and returns every error, in field order; the first is the
+error `from_env` returns.
+**The environment.** Each `Jam` has an `Env` with three layers. For each
+name, the first layer that has it decides, highest first:
+
+1. `Jam::with_env(name, value)` / `with_envs([..])` (`Env::set`);
+2. the process environment, unless `Jam::isolated_env()`;
+3. `.env` files: `Jam::dotenv(path)` / `dotenv_optional(path)` (`dotenv`
+   feature), in load order; within a file the first assignment wins.
+
+`Jam::without_env(name)` hides a name in every layer. An empty value counts
+as unset and still decides (it hides the layers below). The process
+environment is never written. Tests set variables on their own jam, so
+tests running in parallel can't see each other's values. `Env`'s `Debug`
+lists override names and file paths only. `Env::source(name)` says which
+layer supplies a name, and `Env::names()` lists every name that is set.
+
+`with_env` beats the process environment because it is the app's own code
+(or a test). `.env` is below the process environment, as in Laravel and
+`dotenvy`, so a deployment can override the file.
+
+**`.env` files** (the `dotenv` feature, `dotenvy` 0.15). The file is read
+when `dotenv` is called. A missing file is an error for `dotenv` and
+ignored by `dotenv_optional`. A leading byte order mark is skipped. Syntax
+is `dotenvy`'s: `KEY=value`, `export KEY=value`, `#` comments, single
+quotes (literal, `$` kept), double quotes (escapes, `${VAR}`), `$VAR` /
+`${VAR}` in unquoted values. A reference resolves against the process
+environment, then earlier lines of the same file, else empty. It never sees
+`with_env` values, and it sees the process environment even in an
+isolated jam: `dotenvy` gives no way to change that. A parse error is a
+`DotEnvError { file, line, variable, message }`. It never contains the
+line's text. The 1-based line is found by re-parsing growing prefixes of
+the file until one fails the same way, never by searching for the failing
+text (which could match inside an earlier multi-line value); it is left out
+for files over 10,000 lines. `variable` is set only when certain: the
+failing item's first line is a conventional name (`[A-Z_][A-Z0-9_]*`,
+optionally after `export`) and `=`, and parsing failed after the `=`.
 
 **Precedence**, lowest to highest:
 
 1. the field's `default`;
 2. the defaults of each slice that declared the section
    (`Registrar::section_defaults`), in slice input order;
-3. the environment variable, if set;
+3. the environment variable (or an alias), if set, from whichever layer
+   has it;
 4. the app's `Jam::configure::<T>(|t| ..)` closures, in call order.
 
 The engine runs `from_env`, then each slice's defaults, then `apply_env`
@@ -434,6 +498,51 @@ true`), which is never included.
 
 **Secrets.** `Secret<T>`'s `Debug` and `Display` print `***`; read it with
 `expose()`. A section can derive `Debug` normally.
+
+**The registry.** `Loaf::sections() -> Vec<SectionReport>` lists every
+section declared at load (in first-declared order), then every section
+read later through `Loaf::section` (in first-read order). Each report has
+`name`, `type_name`, `declared_by` (the declaring slices still loaded when
+sections were read; empty for a lazy read), `fields` and `errors` (empty
+when it was read). Each `FieldReport` has `info` (the `FieldInfo`), `value`
+(the `FieldValue` text: `***` for a secret, `None` when unset or when the
+section failed) and `source`, one `ValueSource` worked out per field:
+
+1. `Code` if a `Jam::configure` closure changed the field's value;
+2. else `WithEnv { name }`, `Env { name }` or `DotEnv { file, name }` if a
+   layer has one of the field's names (canonical first). This is decided by
+   whether the name is set, not by comparing values, so a variable equal to
+   the default still counts;
+3. else `SliceDefault { slice }`, the last slice whose defaults changed the
+   value;
+4. else `Default`.
+
+Steps 1 and 3 compare `field_values` before and after each closure, so a
+closure that sets a field to the value it already has isn't seen (the field
+keeps its lower source), and a section without `field_values` never reports
+`Code` or `SliceDefault`. A declared section's report from `load()` is
+kept: a later `Loaf::section` read of a section that failed at load doesn't
+replace it, so `config_errors()` still matches the `LoadReport`.
+
+`FieldReport::alias_in_use()` is the alias that supplied the value, if it
+wasn't the canonical name. For a failed section, `source` uses steps 2 and
+4 only. A lazy read that fails is recorded too, and a later read replaces
+the report. Report helpers (`fields`, `field_values`, `check`) that panic
+count as empty; they never fail a load. `Loaf::env_names()` lists every
+name set in the jam's `Env`; `Loaf::unread_env_names(prefix)` lists those
+starting with `prefix` that no field in the registry reads, by name or
+alias.
+
+**Aggregated errors.** `Loaf::config_errors()` is every `SectionReport`'s
+`errors`, in order. A failed section's errors are `FromEnv::check`'s, plus
+the build error first when `check` doesn't already list it (a panic, a slice
+default or a `configure` closure). `LoadReport::section_errors()` is each
+`LoadError::Section` error once (a section declared by several slices fails
+each of them with the same error); dependency cascade failures aren't
+included. `config::ConfigErrors(&errors)` displays them as
+`the configuration is invalid:` followed by one `  - {error}` line each;
+`config::describe_errors` returns that string. None of them ever contains a
+secret.
 
 ---
 
@@ -546,6 +655,10 @@ pub async fn start_fails(jam: Jam) -> Error;               // start must fail
 pub async fn load_fails(jam: Jam) -> Vec<SliceFailure>;    // a slice must fail to load
 pub fn describe_failures(name: &str, report: &LoadReport) -> String;
 ```
+
+With the `dotenv` feature too, `Jam::for_testing(dir)` is
+`Jam::new("test").isolated_env().dotenv_optional(dir/.env.testing)`. It
+never reads `dir/.env`.
 
 `run`:
 
@@ -882,7 +995,10 @@ sandwich exactly.
 #[must_use]
 pub struct LoadReport { pub loaded: Vec<String>, pub failures: Vec<SliceFailure> }
 pub struct SliceFailure { pub slice: String, pub error: LoadError }
-impl LoadReport { pub fn failure(&self, slice: &str) -> Option<&LoadError>; }
+impl LoadReport {
+    pub fn failure(&self, slice: &str) -> Option<&LoadError>;
+    pub fn section_errors(&self) -> Vec<&SectionError>;   // §3.6, once each, no cascade
+}
 ```
 
 `loaded` lists the loaded slices in input order. `failures` lists failed
@@ -917,7 +1033,8 @@ warning.
 - The `sandwich` crate depends only on **tokio** (`rt`). The optional
   `macros` feature adds the `sandwich-macros` proc-macro crate (`syn`,
   `quote`, `proc-macro2`, compile time only). The optional `testing`
-  feature (§4.5) adds no dependencies.
+  feature (§4.5) adds no dependencies. The optional `dotenv` feature (§3.6)
+  adds `dotenvy` for `.env` parsing.
 
 ---
 
@@ -931,7 +1048,10 @@ pub use {Event, Signal, Key, events, Slice, Registrar, Ctx, Dependency, Dependen
 pub mod deps;   // normalise, check_required, check_normalised, sort_by_dependency_info, Normalised
 pub mod graph;  // TopologicalGraph, GraphError, AdjacencyError
 pub use {FromCall, Context, Dep, Handles, SignalHandler, EventHandler};  // §3.5
-pub mod config;  // §3.6: EnvValue, parse_duration, read, read_list, parse, parse_list
+pub mod config;  // §3.6: EnvValue, parse_duration, format_duration, read, read_list, parse,
+                 // parse_list, read_any, read_list_any, first_set, missing_any, FieldInfo,
+                 // ValueKind, FieldValue, ValueSource, SectionReport, FieldReport,
+                 // ConfigErrors, describe_errors, DotEnvError
 pub use config::{Env, FromEnv, Secret, Section, SectionError};             // §3.6
 #[cfg(feature = "macros")]
 pub use sandwich_macros::{slice, Section};  // §3.4, §3.6 (the derive)
@@ -952,6 +1072,12 @@ impl Jam {
     fn without_env(self, name) -> Self;           fn isolated_env(self) -> Self;
     fn env(self, Env) -> Self;
     fn configure<T: FromEnv>(self, f: impl Fn(&mut T)) -> Self;
+    #[cfg(feature = "dotenv")]
+    fn dotenv(self, path) -> Result<Self, DotEnvError>;
+    #[cfg(feature = "dotenv")]
+    fn dotenv_optional(self, path) -> Result<Self, DotEnvError>;
+    #[cfg(all(feature = "testing", feature = "dotenv"))]
+    fn for_testing(dir) -> Result<Self, DotEnvError>;   // §4.5
     async fn load(self) -> Result<(Loaf, LoadReport), LoadError>;
 }
 
@@ -983,6 +1109,10 @@ impl Loaf {
     fn try_context<T>(&self) -> Result<Arc<T>, Error>;              // Err(ContextMissing)
     fn section<T: FromEnv>(&self) -> Result<Arc<T>, Error>;         // §3.6, Err(Section)
     fn env(&self) -> &Env;
+    fn sections(&self) -> Vec<SectionReport>;                       // §3.6, the registry
+    fn config_errors(&self) -> Vec<SectionError>;                   // every problem
+    fn env_names(&self) -> Vec<String>;
+    fn unread_env_names(&self, prefix: &str) -> Vec<String>;
     fn crumbs(&self) -> BTreeMap<&'static str, Vec<String>>;
     fn crumb(&self, impl Key) -> Option<Vec<String>>;
     fn crumb_by_name(&self, &str) -> Option<Vec<String>>;
@@ -1153,6 +1283,8 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/properties.rs` | Randomized, seeded invariants: the raw sort over 500 random DAGs and 500 random cycles; 150 random slice graphs per runtime flavour, checking load/failure partitioning, the cascade, crumb membership and order, reverse `SHUTDOWN`, that the lifecycle follows the crumbs, and that loading is deterministic |
 | `sandwich/tests/handlers.rs` | Handler parameters (§3.5) through `Registrar::handle`: every built-in parameter, a custom `FromCall`, typed closures, 8 parameters, a missing context or slice, a failing or panicking parameter, mixing `handle` with `on` |
 | `sandwich/tests/config.rs` | Config sections (§3.6): field defaults, parsing (`Duration`, `bool`, lists, `Option`), empty values, the precedence order (field default, slice defaults in input order, env, `Jam::configure`), caching, a missing or bad value failing every declaring slice and cascading, slices that don't declare it unaffected, lazy reads and their errors, panicking defaults, a panicking `from_env` / `parse_env` (value not shown) / `default` expression as load failures, slices dropped for a missing dependency adding no defaults, the `Section<T>` parameter, env isolation between 16 parallel jams, secrets hidden from `Debug` and errors |
+| `sandwich/tests/config_report.rs` | §3.6 round 2: aliases (canonical wins within a layer, layer order wins across layers including a process alias over a `.env` canonical name, order, apply over slice defaults, errors naming the alias used), `Display` before `Debug` in values, secret defaults shown as `***`, a lazy read keeping the load-time report, derived `FieldInfo`s (aliases unprefixed, defaults as text, required, secret, separator, kind, doc), hand-written defaults, `check` reporting every bad field without secrets, `Env` layers and `source` (with_env > process > `.env`, first file wins, isolation keeps files, empty hides), the registry's sources (`Default`, `SliceDefault`, `Env`, `DotEnv`, `WithEnv`, `Code`, a set value equal to the default, a secret changed by code), lazy reads in the registry, a failed section listing every error once with no cascade, panicking report helpers, `env_names` / `unread_env_names` |
+| `sandwich/tests/dotenv.rs` | `.env` files (`dotenv` feature): quotes, escapes, comments, `export`, single-quoted `$`, `${VAR}` from earlier lines, BOM, first assignment wins, a bad line's error (file, line, variable, no value), a bad line after a multi-line secret that contains its text, a variable named only when certain, missing vs optional files, process over file and `with_env` over both, the source in the registry, `Jam::for_testing` reading `.env.testing` and never `.env` |
 | `sandwich/tests/testing.rs` | The harness (§4.5): lifecycle order around the body, shutdown after a body panic (inside the future, or while building it) with the panic kept, every load failure listed, a failed start shutting down, `start_fails`, `load_fails`, a fresh app per run |
 | `sandwich-macros/tests/test_attr.rs` | `#[sandwich::test]` with a function or an expression jam, tokio arguments, `-> Result`, `#[should_panic]`; `#[slice(sections(..))]`; `#[derive(Section)]` with a prefix |
 | `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every parameter shape, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |

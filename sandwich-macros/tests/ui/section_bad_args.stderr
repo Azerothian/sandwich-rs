@@ -10,7 +10,7 @@ error: `separator` is only for `Vec<T>` fields
 6 |     #[env("A_PORT", separator = "|")]
   |                                 ^^^
 
-error: unknown argument: expected `default = ..` or `separator = ".."`
+error: unknown argument: expected `default = ..`, `separator = ".."` or `alias = ".."`
  --> tests/ui/section_bad_args.rs:8:21
   |
 8 |     #[env("A_NAME", fallback = "x")]
