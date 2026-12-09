@@ -4,6 +4,8 @@
 //! ```text
 //! cargo run -p sandwich --example settings
 //! SHOP_PORT=9000 SHOP_CURRENCIES="AUD|NZD" cargo run -p sandwich --example settings
+//! STRIPE_KEY=old cargo run -p sandwich --example settings     # a deprecated alias
+//! cargo run -p sandwich --features dotenv --example settings  # also reads ./.env
 //! cargo test -p sandwich --features macros,testing --example settings
 //! ```
 //!
@@ -18,8 +20,16 @@
 //! - `main` has the last word with `Jam::configure::<Shop>(..)`.
 //! - A handler takes the section as a `Section<Shop>` parameter.
 //!
+//! - `api_key` also reads the old name `STRIPE_KEY` (an alias); the new
+//!   name wins when both are set.
+//! - After load, `main` prints every field with its value (the key as
+//!   `***`) and where it came from, warns about a deprecated name or a
+//!   `SHOP_*` variable nothing reads, and lists every config problem at
+//!   once if there are any.
+//!
 //! Precedence, lowest to highest: the field's `default`, the slice's
-//! defaults, the environment variable, then `Jam::configure`.
+//! defaults, a `.env` file (the `dotenv` feature), the process environment,
+//! `Jam::with_env`, then `Jam::configure`.
 //!
 //! The tests at the bottom build a fresh app per test from `configure()`
 //! with `#[sandwich::test]` (the `testing` feature), set variables with
@@ -29,6 +39,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use sandwich::config::ConfigErrors;
 use sandwich::{events, slice, Error, Jam, Registrar, Secret, Section};
 
 #[derive(Debug, Clone, Section)]
@@ -40,7 +51,8 @@ pub struct Shop {
     pub currencies: Vec<String>,
     #[env("CART_TTL", default = "30m")]
     pub cart_ttl: Duration,
-    #[env("API_KEY")]
+    /// The payment provider's key.
+    #[env("API_KEY", alias = "STRIPE_KEY")]
     pub api_key: Secret<String>,
     #[env("BANNER")]
     pub banner: Option<String>,
@@ -78,14 +90,33 @@ pub fn configure() -> Jam {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Error> {
-    let jam = configure()
-        // a demo key so the example runs without one in the environment
-        .with_env("SHOP_API_KEY", "demo-key")
-        // the app has the last word
-        .configure::<Shop>(|s| s.cart_ttl = s.cart_ttl.min(Duration::from_secs(3600)));
+    let mut jam = configure();
+    // a demo key so the example runs without one in the environment
+    if std::env::var_os("SHOP_API_KEY").is_none() && std::env::var_os("STRIPE_KEY").is_none() {
+        jam = jam.with_env("SHOP_API_KEY", "demo-key");
+    }
+    // `.env` sits under the process environment; a bad line names the file
+    // and line, never the value
+    #[cfg(feature = "dotenv")]
+    let jam = jam.dotenv_optional(".env").map_err(Error::handler)?;
+    // the app has the last word
+    let jam = jam.configure::<Shop>(|s| s.cart_ttl = s.cart_ttl.min(Duration::from_secs(3600)));
     let (loaf, report) = jam.load().await?;
-    for f in &report.failures {
-        eprintln!("{}: {}", f.slice, f.error);
+    if !report.failures.is_empty() {
+        eprintln!("{}", ConfigErrors(&loaf.config_errors()));
+        return Err(Error::msg("checkout did not load"));
+    }
+    for section in loaf.sections() {
+        for f in &section.fields {
+            let value = f.value.as_deref().unwrap_or("(unset)");
+            println!("{} = {value}  [{}]", f.info.variable, f.source);
+            if let Some(old) = f.alias_in_use() {
+                eprintln!("warning: `{old}` is deprecated, use `{}`", f.info.variable);
+            }
+        }
+    }
+    for name in loaf.unread_env_names("SHOP_") {
+        eprintln!("warning: `{name}` is set but nothing reads it");
     }
     let shop = loaf.section::<Shop>()?;
     println!("config: {shop:?}");
@@ -134,6 +165,19 @@ mod tests {
             LoadError::Section { slice, error } if slice == "checkout"
                 && error.variable.as_deref() == Some("SHOP_API_KEY")
         ));
+    }
+
+    #[sandwich::test(jam = configure().isolated_env().with_env("STRIPE_KEY", "old-key"))]
+    async fn the_old_key_name_still_works(loaf: Loaf) {
+        assert_eq!(loaf.section::<Shop>().unwrap().api_key.expose(), "old-key");
+        let sections = loaf.sections();
+        let key = sections[0]
+            .fields
+            .iter()
+            .find(|f| f.info.field == "api_key")
+            .unwrap();
+        assert_eq!(key.alias_in_use(), Some("STRIPE_KEY"));
+        assert_eq!(key.value.as_deref(), Some("***"));
     }
 
     #[sandwich::test(jam = test_jam)]

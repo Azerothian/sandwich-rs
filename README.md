@@ -113,6 +113,11 @@ that slice in the `LoadReport` instead of panicking. Handlers take a
 defaults, the variable, then the app's `Jam::configure::<Http>(..)`. Tests
 set variables with `Jam::with_env` instead of touching the process
 environment ([guide §9.4](docs/guide.md#94-config-from-the-environment)).
+The `dotenv` feature adds `.env` files below the process environment, and
+`#[env("NEW", alias = "OLD")]` keeps renamed variables working. After load,
+`loaf.sections()` shows each value and where it came from (secrets as
+`***`), and `loaf.config_errors()` lists every problem at once
+([guide §9.5](docs/guide.md#95-env-files-renamed-variables-and-the-config-report)).
 
 For tests, the `testing` feature builds a fresh app per test from your
 `fn configure() -> Jam` and always shuts it down, even when the test panics:

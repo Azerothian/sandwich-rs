@@ -57,6 +57,16 @@ cargo run -p sw-notes --example notes
   `Error::Section`, and errors never echo a `Secret` value. Precedence is
   field default < slice `section_defaults` < env < `Jam::configure`. Keep
   the tests in `sandwich/tests/config.rs` that pin these.
+- The env layers are `with_env` > process > `.env` files (first loaded
+  wins). A `.env` error names the file and line, never the line's text.
+  `Jam::for_testing` reads `.env.testing` only, never `.env`. An alias is
+  read only when the canonical name is unset. `loaf.sections()` reports a
+  field's source by whether a layer sets its name (not by comparing
+  values), shows secrets as `***`, and `loaf.config_errors()` lists every
+  bad field once. Report helpers never panic a load. `dotenvy` stays
+  behind the `dotenv` feature, off by default. Keep the tests in
+  `sandwich/tests/config_report.rs` and `sandwich/tests/dotenv.rs` that
+  pin these.
 - The `testing` harness always shuts the app down, including after a panic
   in the test body, and lists every load failure. It stays behind the
   `testing` feature with no extra dependencies. Keep the tests in

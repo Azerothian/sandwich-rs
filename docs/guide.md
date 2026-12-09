@@ -600,7 +600,7 @@ Each value comes from, lowest to highest:
 | --- | --- | --- |
 | 1 | the field's `default` | `default = 8080` |
 | 2 | each declaring slice's `section_defaults`, in slice order | `s.port = 3000` |
-| 3 | the environment variable | `SHOP_PORT=9000` |
+| 3 | the environment variable (from `.env`, the process or `with_env`; [§9.5](#95-env-files-renamed-variables-and-the-config-report)) | `SHOP_PORT=9000` |
 | 4 | the app's `Jam::configure` | `s.port = 443` |
 
 With `SHOP_PORT=9000` set and the four lines above, `port` is `443`;
@@ -618,6 +618,87 @@ value)`, `with_envs([..])` and `without_env(name)` change what this jam
 sees without touching the process, and `isolated_env()` ignores the process
 environment entirely; tests use them ([§14](#14-testing-slices)).
 `sandwich/examples/settings.rs` puts all of this together.
+
+### 9.5 `.env` files, renamed variables and the config report
+
+**`.env` files** (the `dotenv` feature) sit *under* the process
+environment, as in Laravel and most `.env` loaders:
+
+```rust
+let jam = Jam::new("shop")
+    .dotenv_optional(".env")?        // or .dotenv(path): the file must exist
+    .slice(Checkout);
+```
+
+For each variable, the first of these that has it wins: `Jam::with_env`,
+the process environment, then the `.env` files in the order they were
+loaded (and the first assignment within a file). An empty value counts as
+unset, and it hides the layers below it. The file is read when you call
+`dotenv`, so a syntax error comes back there. The error names the file,
+the line number and the variable, never the line's text, which may hold a
+secret. Quotes, escapes, `export`, comments and `${VAR}` references work as
+in `dotenvy`. Single quotes keep `$` as written. A `${VAR}` is looked up in
+the process environment first, then in earlier lines of the same file; it
+never sees `with_env` values, and it sees the process environment even in
+an `isolated_env()` jam.
+
+**Renamed variables.** When a variable gets a new name, keep the old one
+as an alias:
+
+```rust
+#[derive(Debug, Clone, Section)]
+#[section(name = "db", prefix = "SHOP_")]
+pub struct Db {
+    /// Where the database is.
+    #[env("DATABASE_URL", alias = "DATABASE_URL", alias = "DB_URL")]
+    pub url: String,                 // SHOP_DATABASE_URL, else DATABASE_URL, else DB_URL
+}
+```
+
+The canonical name wins when both are set, then the aliases in order.
+Aliases are used exactly as written; the prefix doesn't apply to them. A
+bad value names the variable that was actually used.
+
+**The config report.** After `load()`, `loaf.sections()` lists every
+section the jam declared or read. For each section you get its fields,
+with each value as text (a `Secret` as `***`) and where it came from:
+
+```rust
+use sandwich::config::{ConfigErrors, ValueSource};
+
+let (loaf, report) = jam.load().await?;
+if !report.failures.is_empty() {
+    // every problem in every section, one per line, no secrets
+    eprintln!("{}", ConfigErrors(&loaf.config_errors()));
+}
+for section in loaf.sections() {
+    for f in &section.fields {
+        println!("{} = {:?} [{}]", f.info.variable, f.value, f.source);
+        if let Some(old) = f.alias_in_use() {
+            eprintln!("`{old}` is deprecated: use `{}`", f.info.variable);
+        }
+    }
+}
+for name in loaf.unread_env_names("SHOP_") {
+    eprintln!("`{name}` is set but nothing reads it");
+}
+```
+
+`f.source` is a `ValueSource`: `Default`, `SliceDefault { slice }`,
+`Env { name }` (the process), `DotEnv { file, name }`, `WithEnv { name }`
+or `Code` (`Jam::configure` changed it). A variable that is set counts as
+the source even when its value equals the default. `f.info` is the field's
+`FieldInfo`: its canonical variable, aliases, default as text, whether it
+is required or secret, the list separator, the kind of value and its doc
+comment. That is enough to generate a `.env.example`. `Shop::fields()`
+gives the same list without loading anything. `loaf.env_names()` lists
+every variable that is set (names only).
+
+`loaf.config_errors()` has every problem, not only the first: a derived
+section checks each field on its own (`FromEnv::check`).
+`report.section_errors()` gives the first error of each failed section,
+straight from the `LoadReport`, without the "missing dependency" failures
+that follow from it.
 
 ---
 
@@ -856,6 +937,20 @@ never with `std::env::set_var`: tests run in parallel, and the process
 environment is shared by all of them. A jam's variables are seen only by
 that jam.
 
+**A `.env.testing` file.** With the `dotenv` feature too,
+`Jam::for_testing(env!("CARGO_MANIFEST_DIR"))?` is
+`Jam::new("test").isolated_env()` plus that directory's `.env.testing`, if
+it has one. It never reads the developer's `.env`, so tests stay
+hermetic:
+
+```rust
+fn configure() -> Jam {
+    Jam::for_testing(env!("CARGO_MANIFEST_DIR"))
+        .expect(".env.testing is valid")
+        .slice(Checkout)
+}
+```
+
 Other useful checks:
 
 - `report.failures` / `report.failure("name")` for dependency wiring, when
@@ -900,6 +995,7 @@ Handlers still shouldn't block their thread for long: use
 | `ContextMissing` | A `Context<T>` parameter or `try_context::<T>()`, but `main` never called `.context(T)` on the `Jam`. |
 | `SliceNotFound` from a `Dep<S>` parameter | No slice of type `S` loaded: it isn't in the `Jam`, or it is in `report.failures`. |
 | `RecursionLimit` | Handlers call `execute` / `emit` on each other in a loop deeper than 64 levels. |
+| A config value isn't what you expect | Print `loaf.sections()`: each field's value and its `source` (default, a slice's default, which variable or `.env` file, or `Jam::configure`). |
 | `NoRuntime` | `load()` or a call ran outside a tokio runtime: call it from `#[tokio::main]` / `#[tokio::test]` or inside `Runtime::block_on`. |
 | `HandlerCancelled` | The runtime shut down (or aborted the task) while a handler was running. |
 | "future cannot be sent between threads safely" | A handler holds a `Mutex` guard (or another non-`Send` value) across an `.await` ([§10](#10-slice-state)). |

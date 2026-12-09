@@ -18,18 +18,30 @@
 //! 3. the environment variable, when set (and not empty);
 //! 4. the app's own code, [`Jam::configure`](crate::Jam::configure).
 //!
-//! The environment is the process environment, plus any
-//! [`Jam::with_env`](crate::Jam::with_env) overrides. Tests use overrides
-//! (and [`Jam::isolated_env`](crate::Jam::isolated_env)) instead of changing
-//! the process environment, so tests running in parallel can't see each
-//! other's values.
+//! The environment has layers. For each variable the first layer that has
+//! it decides, from highest to lowest:
+//!
+//! 1. [`Jam::with_env`](crate::Jam::with_env) overrides (code and tests);
+//! 2. the process environment (unless
+//!    [`Jam::isolated_env`](crate::Jam::isolated_env));
+//! 3. `.env` files loaded with [`Jam::dotenv`](crate::Jam::dotenv) (the
+//!    `dotenv` feature), the first file loaded first.
+//!
+//! Tests use overrides (and `isolated_env`) instead of changing the process
+//! environment, so tests running in parallel can't see each other's values.
+//!
+//! After load, [`Loaf::sections`](crate::Loaf::sections) lists every section
+//! with each field's value (secrets as `***`) and where it came from
+//! ([`ValueSource`]), and [`Loaf::config_errors`](crate::Loaf::config_errors)
+//! lists every problem at once ([`ConfigErrors`]).
 
 use std::any::{Any, TypeId};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::ops::Deref;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -39,15 +51,30 @@ use crate::loaf::Loaf;
 
 // ----- Env ------------------------------------------------------------------
 
-/// Where sections read their variables: the process environment, overlaid
-/// with values set on the [`Jam`](crate::Jam).
+/// Where sections read their variables: [`Env::set`] overrides, then the
+/// process environment, then `.env` files.
 ///
-/// `Debug` lists only the names of the overrides, never their values.
+/// `Debug` lists only the names of the overrides and the paths of the
+/// files, never a value.
 #[derive(Clone, Default)]
 pub struct Env {
     overrides: HashMap<String, String>,
     removed: HashSet<String>,
     isolated: bool,
+    files: Vec<Arc<DotEnvFile>>,
+}
+
+/// The variables of one `.env` file, first assignment of each name.
+struct DotEnvFile {
+    path: PathBuf,
+    vars: HashMap<String, String>,
+}
+
+/// Which layer of an [`Env`] has a variable.
+enum Layer<'a> {
+    Override,
+    Process,
+    File(&'a Path),
 }
 
 impl Env {
@@ -89,18 +116,114 @@ impl Env {
     }
 
     /// The value of `name`: an override, else the process environment
-    /// (unless isolated). An empty value counts as unset; a value that isn't
-    /// valid Unicode does too.
+    /// (unless isolated), else the first `.env` file that sets it. The first
+    /// layer that has the name decides: an empty value there counts as
+    /// unset, and so does a value that isn't valid Unicode.
     pub fn get(&self, name: &str) -> Option<String> {
+        self.lookup(name).map(|(value, _)| value)
+    }
+
+    /// Where the value of `name` comes from: [`ValueSource::WithEnv`],
+    /// [`ValueSource::Env`] or [`ValueSource::DotEnv`], or `None` when it is
+    /// unset (as [`Env::get`] sees it).
+    pub fn source(&self, name: &str) -> Option<ValueSource> {
+        let name_s = name.to_string();
+        self.lookup(name).map(|(_, layer)| match layer {
+            Layer::Override => ValueSource::WithEnv { name: name_s },
+            Layer::Process => ValueSource::Env { name: name_s },
+            Layer::File(path) => ValueSource::DotEnv {
+                file: path.to_path_buf(),
+                name: name_s,
+            },
+        })
+    }
+
+    fn lookup(&self, name: &str) -> Option<(String, Layer<'_>)> {
         if self.removed.contains(name) {
             return None;
         }
-        let value = match self.overrides.get(name) {
-            Some(v) => Some(v.clone()),
-            None if self.isolated => None,
-            None => std::env::var(name).ok(),
+        let found = if let Some(v) = self.overrides.get(name) {
+            Some((v.clone(), Layer::Override))
+        } else if let Some(v) = (!self.isolated).then(|| std::env::var_os(name)).flatten() {
+            v.into_string().ok().map(|v| (v, Layer::Process))
+        } else {
+            self.files.iter().find_map(|f| {
+                f.vars
+                    .get(name)
+                    .map(|v| (v.clone(), Layer::File(f.path.as_path())))
+            })
         };
-        value.filter(|v| !v.is_empty())
+        found.filter(|(v, _)| !v.is_empty())
+    }
+
+    /// Every variable name that has a value (as [`Env::get`] sees it), in
+    /// every layer, sorted. Use it to warn about variables no section reads.
+    pub fn names(&self) -> Vec<String> {
+        let mut candidates: BTreeSet<String> = self.overrides.keys().cloned().collect();
+        if !self.isolated {
+            candidates.extend(std::env::vars_os().filter_map(|(k, _)| k.into_string().ok()));
+        }
+        for f in &self.files {
+            candidates.extend(f.vars.keys().cloned());
+        }
+        candidates
+            .into_iter()
+            .filter(|n| self.get(n).is_some())
+            .collect()
+    }
+
+    /// The `.env` files loaded into this source, in load order.
+    pub fn dotenv_files(&self) -> Vec<PathBuf> {
+        self.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    /// Add `vars` as the lowest layer, as if read from the `.env` file
+    /// `path` (the first assignment of a name wins). [`Env::dotenv`] reads
+    /// a real file; this is for files read some other way.
+    pub fn add_dotenv_vars<K, V>(
+        &mut self,
+        path: impl Into<PathBuf>,
+        vars: impl IntoIterator<Item = (K, V)>,
+    ) -> &mut Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let mut map = HashMap::new();
+        for (k, v) in vars {
+            map.entry(k.into()).or_insert_with(|| v.into());
+        }
+        self.files.push(Arc::new(DotEnvFile {
+            path: path.into(),
+            vars: map,
+        }));
+        self
+    }
+
+    /// Read the `.env` file at `path` into the lowest layer. A missing file
+    /// is an error; see [`Env::dotenv_optional`].
+    #[cfg(feature = "dotenv")]
+    pub fn dotenv(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, DotEnvError> {
+        let path = path.as_ref();
+        match crate::dotenv::read(path)? {
+            Some(vars) => Ok(self.add_dotenv_vars(path, vars)),
+            None => Err(DotEnvError::new(
+                path,
+                None,
+                None,
+                "the file does not exist",
+            )),
+        }
+    }
+
+    /// [`Env::dotenv`], but a missing file is fine.
+    #[cfg(feature = "dotenv")]
+    pub fn dotenv_optional(&mut self, path: impl AsRef<Path>) -> Result<&mut Self, DotEnvError> {
+        let path = path.as_ref();
+        if let Some(vars) = crate::dotenv::read(path)? {
+            self.add_dotenv_vars(path, vars);
+        }
+        Ok(self)
     }
 }
 
@@ -110,13 +233,63 @@ impl fmt::Debug for Env {
         names.sort();
         let mut removed: Vec<_> = self.removed.iter().collect();
         removed.sort();
+        let files: Vec<_> = self.files.iter().map(|f| &f.path).collect();
         f.debug_struct("Env")
             .field("overrides", &names)
             .field("removed", &removed)
             .field("isolated", &self.isolated)
+            .field("dotenv_files", &files)
             .finish()
     }
 }
+
+/// A `.env` file that can't be read or doesn't parse. It names the file and
+/// the line (and the variable, when it can be found), never the line's
+/// text, which may hold a secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DotEnvError {
+    /// The file.
+    pub file: PathBuf,
+    /// The 1-based line, for a syntax error.
+    pub line: Option<usize>,
+    /// The variable the bad line assigns, when it can be found.
+    pub variable: Option<String>,
+    /// What went wrong.
+    pub message: String,
+}
+
+impl DotEnvError {
+    /// A new error. `message` must not hold a value from the file.
+    pub fn new(
+        file: impl Into<PathBuf>,
+        line: Option<usize>,
+        variable: Option<String>,
+        message: impl Into<String>,
+    ) -> Self {
+        DotEnvError {
+            file: file.into(),
+            line,
+            variable,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for DotEnvError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "`{}`", self.file.display())?;
+        if let Some(line) = self.line {
+            write!(f, " line {line}")?;
+        }
+        if let Some(v) = &self.variable {
+            write!(f, " (`{v}`)")?;
+        }
+        write!(f, ": {}", self.message)
+    }
+}
+
+impl std::error::Error for DotEnvError {}
 
 // ----- values ---------------------------------------------------------------
 
@@ -152,8 +325,17 @@ pub trait EnvValue: Sized + Send + Sync + 'static {
     /// value.
     fn parse_env(s: &str) -> Result<Self, String>;
 
-    /// When true, errors never include the value.
+    /// When true, errors never include the value, and reports show it as
+    /// `***`.
     const SECRET: bool = false;
+
+    /// The value as it would be written in the variable, for reports
+    /// ([`Loaf::sections`](crate::Loaf::sections)). `None` (the default)
+    /// makes the report fall back to the type's `Display`, then `Debug`.
+    /// [`Secret<T>`] returns the inner value here; the engine masks it.
+    fn to_env(&self) -> Option<String> {
+        None
+    }
 }
 
 macro_rules! from_str_values {
@@ -161,6 +343,9 @@ macro_rules! from_str_values {
         impl EnvValue for $t {
             fn parse_env(s: &str) -> Result<Self, String> {
                 s.trim().parse::<$t>().map_err(|e| format!("expected {}: {e}", $what))
+            }
+            fn to_env(&self) -> Option<String> {
+                Some(self.to_string())
             }
         }
     )*};
@@ -180,11 +365,17 @@ impl EnvValue for String {
     fn parse_env(s: &str) -> Result<Self, String> {
         Ok(s.to_string())
     }
+    fn to_env(&self) -> Option<String> {
+        Some(self.clone())
+    }
 }
 
 impl EnvValue for PathBuf {
     fn parse_env(s: &str) -> Result<Self, String> {
         Ok(PathBuf::from(s))
+    }
+    fn to_env(&self) -> Option<String> {
+        Some(self.display().to_string())
     }
 }
 
@@ -195,6 +386,9 @@ impl EnvValue for char {
             (Some(c), None) => Ok(c),
             _ => Err("expected a single character".into()),
         }
+    }
+    fn to_env(&self) -> Option<String> {
+        Some(self.to_string())
     }
 }
 
@@ -207,6 +401,9 @@ impl EnvValue for bool {
             _ => Err("expected a boolean (true/false, 1/0, yes/no, on/off)".into()),
         }
     }
+    fn to_env(&self) -> Option<String> {
+        Some(self.to_string())
+    }
 }
 
 /// Whole seconds (`30`), or a whole number with one unit: `ms`, `s`, `m`,
@@ -215,6 +412,26 @@ impl EnvValue for Duration {
     fn parse_env(s: &str) -> Result<Self, String> {
         parse_duration(s)
     }
+    fn to_env(&self) -> Option<String> {
+        Some(format_duration(*self))
+    }
+}
+
+/// Write a duration the way [`parse_duration`] reads it, in the largest
+/// unit that is exact (`90s`, `5m`, `1h`, `500ms`). Sub-millisecond parts
+/// are dropped.
+pub fn format_duration(d: Duration) -> String {
+    let ms = d.as_millis();
+    if ms % 1000 != 0 {
+        return format!("{ms}ms");
+    }
+    let secs = d.as_secs();
+    for (unit, size) in [("d", 86_400), ("h", 3_600), ("m", 60)] {
+        if secs != 0 && secs % size == 0 {
+            return format!("{}{unit}", secs / size);
+        }
+    }
+    format!("{secs}s")
 }
 
 /// Parse a duration the way [`Duration`] section fields do: whole seconds,
@@ -293,6 +510,9 @@ impl<T: EnvValue> EnvValue for Secret<T> {
         T::parse_env(s).map(Secret)
     }
     const SECRET: bool = true;
+    fn to_env(&self) -> Option<String> {
+        self.0.to_env()
+    }
 }
 
 // ----- sections -------------------------------------------------------------
@@ -335,6 +555,332 @@ pub trait FromEnv: Send + Sync + 'static + Sized {
     /// rest. The engine calls it after the slices' defaults, so the
     /// environment wins over them.
     fn apply_env(&mut self, env: &Env) -> Result<(), SectionError>;
+
+    /// The section's fields, for reports and `.env.example` generation.
+    /// `#[derive(Section)]` lists every `#[env]` field; a hand-written impl
+    /// may list its own (see [`FieldInfo::new`]). Defaults to none.
+    fn fields() -> &'static [FieldInfo] {
+        &[]
+    }
+
+    /// The current value of each field in [`FromEnv::fields`], in the same
+    /// order, for reports. Build each with [`FieldValue::of`] so secrets
+    /// are masked. Defaults to none (the report then has no values).
+    fn field_values(&self) -> Vec<FieldValue> {
+        Vec::new()
+    }
+
+    /// Every problem reading the section from `env`, not only the first.
+    /// `#[derive(Section)]` checks each field on its own; the default runs
+    /// [`FromEnv::from_env`] and returns its error, if any.
+    fn check(env: &Env) -> Vec<SectionError> {
+        match Self::from_env(env) {
+            Ok(_) => Vec::new(),
+            Err(e) => vec![e],
+        }
+    }
+}
+
+// ----- field metadata -------------------------------------------------------
+
+/// What kind of value a field holds (for reports and example files).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ValueKind {
+    /// Text: `String`, `PathBuf`, `char`.
+    Text,
+    /// `bool`: `true`/`false`, `1`/`0`, `yes`/`no`, `on`/`off`.
+    Bool,
+    /// An integer type.
+    Int,
+    /// `f32` / `f64`.
+    Float,
+    /// A [`Duration`]: whole seconds or a number with a unit.
+    Time,
+    /// `Vec<T>`, split on [`FieldInfo::separator`].
+    List,
+    /// Any other [`EnvValue`] (IP and socket addresses included).
+    Custom,
+}
+
+/// One field of a section: its variable, aliases, default and so on.
+/// `#[derive(Section)]` writes these; a hand-written impl builds them with
+/// [`FieldInfo::new`] and the `with_*` methods, in a `const`:
+///
+/// ```
+/// use sandwich::config::{FieldInfo, ValueKind};
+/// const FIELDS: &[FieldInfo] = &[FieldInfo::new("Http", "port", "HTTP_PORT")
+///     .with_aliases(&["PORT"])
+///     .with_default("8080")
+///     .with_kind(ValueKind::Int)
+///     .with_doc("The port to listen on.")];
+/// assert!(!FIELDS[0].required);
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FieldInfo {
+    /// The section ([`FromEnv::section_name`]).
+    pub section: &'static str,
+    /// The Rust field name.
+    pub field: &'static str,
+    /// The canonical variable (with the section's prefix).
+    pub variable: &'static str,
+    /// Other names read when the canonical one is unset, in order (old,
+    /// deprecated names). The canonical name wins when both are set.
+    pub aliases: &'static [&'static str],
+    /// The default as display text (`default = ..` as written), if any.
+    pub default: Option<&'static str>,
+    /// The section fails without it: no default, not an `Option` or `Vec`.
+    pub required: bool,
+    /// A [`Secret`]: reports show `***`.
+    pub secret: bool,
+    /// The list separator of a `Vec` field.
+    pub separator: Option<&'static str>,
+    /// The kind of value.
+    pub kind: ValueKind,
+    /// The field's doc comment (empty if none).
+    pub doc: &'static str,
+}
+
+impl FieldInfo {
+    /// A field read from `variable`, not required, no default, of kind
+    /// [`ValueKind::Custom`].
+    pub const fn new(section: &'static str, field: &'static str, variable: &'static str) -> Self {
+        FieldInfo {
+            section,
+            field,
+            variable,
+            aliases: &[],
+            default: None,
+            required: false,
+            secret: false,
+            separator: None,
+            kind: ValueKind::Custom,
+            doc: "",
+        }
+    }
+
+    pub const fn with_aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    pub const fn with_default(mut self, default: &'static str) -> Self {
+        self.default = Some(default);
+        self
+    }
+
+    pub const fn with_required(mut self, required: bool) -> Self {
+        self.required = required;
+        self
+    }
+
+    pub const fn with_secret(mut self, secret: bool) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    pub const fn with_separator(mut self, separator: &'static str) -> Self {
+        self.separator = Some(separator);
+        self
+    }
+
+    pub const fn with_kind(mut self, kind: ValueKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub const fn with_doc(mut self, doc: &'static str) -> Self {
+        self.doc = doc;
+        self
+    }
+
+    /// The canonical variable, then the aliases.
+    pub fn names(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.variable).chain(self.aliases.iter().copied())
+    }
+
+    /// Whether `name` is this field's variable or one of its aliases.
+    pub fn reads(&self, name: &str) -> bool {
+        self.names().any(|n| n == name)
+    }
+}
+
+/// A field's current value, as a report shows it. A secret keeps only
+/// `***` (and, privately, a hash so the engine can tell when it changed);
+/// the value itself is never stored.
+#[derive(Clone, PartialEq, Eq)]
+pub struct FieldValue {
+    text: Option<String>,
+    hash: u64,
+}
+
+impl FieldValue {
+    /// A value shown as `text` (`None`: unset, an empty `Option` or `Vec`).
+    pub fn shown(text: Option<String>) -> Self {
+        let hash = hash_of(&text);
+        FieldValue { text, hash }
+    }
+
+    /// A secret: shown as `***` when set.
+    pub fn secret(text: Option<String>) -> Self {
+        let hash = hash_of(&text);
+        FieldValue {
+            text: text.map(|_| "***".to_string()),
+            hash,
+        }
+    }
+
+    /// [`FieldValue::secret`] when `T` is secret, else [`FieldValue::shown`].
+    pub fn of<T: EnvValue>(text: Option<String>) -> Self {
+        if T::SECRET {
+            Self::secret(text)
+        } else {
+            Self::shown(text)
+        }
+    }
+
+    /// The text a report shows (`***` for a secret).
+    pub fn text(&self) -> Option<&str> {
+        self.text.as_deref()
+    }
+}
+
+impl fmt::Debug for FieldValue {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(&self.text, f)
+    }
+}
+
+fn hash_of(text: &Option<String>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut h);
+    h.finish()
+}
+
+/// Where a field's value came from.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ValueSource {
+    /// The field's own default (or unset).
+    Default,
+    /// [`Registrar::section_defaults`](crate::Registrar::section_defaults)
+    /// of this slice.
+    SliceDefault { slice: String },
+    /// The process environment, variable `name` (the canonical name or an
+    /// alias).
+    Env { name: String },
+    /// A `.env` file.
+    DotEnv { file: PathBuf, name: String },
+    /// [`Jam::with_env`](crate::Jam::with_env) / [`Env::set`].
+    WithEnv { name: String },
+    /// [`Jam::configure`](crate::Jam::configure) changed it.
+    Code,
+}
+
+impl ValueSource {
+    /// The variable that supplied the value, for the env sources.
+    pub fn variable(&self) -> Option<&str> {
+        match self {
+            ValueSource::Env { name }
+            | ValueSource::DotEnv { name, .. }
+            | ValueSource::WithEnv { name } => Some(name),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for ValueSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ValueSource::Default => f.write_str("default"),
+            ValueSource::SliceDefault { slice } => write!(f, "default of slice `{slice}`"),
+            ValueSource::Env { name } => write!(f, "env `{name}`"),
+            ValueSource::DotEnv { file, name } => {
+                write!(f, "`{}` `{name}`", file.display())
+            }
+            ValueSource::WithEnv { name } => write!(f, "with_env `{name}`"),
+            ValueSource::Code => f.write_str("code (Jam::configure)"),
+        }
+    }
+}
+
+/// One field in a [`SectionReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct FieldReport {
+    pub info: FieldInfo,
+    /// The value as text (`***` for a secret), or `None` when unset or when
+    /// the section could not be read.
+    pub value: Option<String>,
+    /// Where the value came from.
+    pub source: ValueSource,
+}
+
+impl FieldReport {
+    /// The value came from an alias, not the canonical name: a deprecated
+    /// name is in use.
+    pub fn alias_in_use(&self) -> Option<&str> {
+        self.source
+            .variable()
+            .filter(|name| *name != self.info.variable)
+    }
+}
+
+/// A section the jam declared or read: its fields, their values and
+/// sources, and its errors. From [`Loaf::sections`](crate::Loaf::sections).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct SectionReport {
+    /// [`FromEnv::section_name`].
+    pub name: &'static str,
+    /// The Rust type.
+    pub type_name: &'static str,
+    /// Slices that declared it, in input order (empty when only read with
+    /// `Loaf::section`).
+    pub declared_by: Vec<String>,
+    /// One per [`FromEnv::fields`] entry.
+    pub fields: Vec<FieldReport>,
+    /// Every problem reading it (empty when it was read).
+    pub errors: Vec<SectionError>,
+    pub(crate) type_id: TypeId,
+}
+
+impl SectionReport {
+    /// Whether the section was read.
+    pub fn is_ok(&self) -> bool {
+        self.errors.is_empty()
+    }
+}
+
+/// Every config problem at once, one per line, in the spirit of "the
+/// environment is invalid:". Secrets never appear ([`SectionError`] never
+/// holds one).
+///
+/// ```
+/// use sandwich::config::{ConfigErrors, SectionError};
+/// let errors = [SectionError::missing("db", "DB_URL")];
+/// assert_eq!(
+///     ConfigErrors(&errors).to_string(),
+///     "the configuration is invalid:\n  - config section `db`: `DB_URL` is required but not set",
+/// );
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct ConfigErrors<'a>(pub &'a [SectionError]);
+
+impl fmt::Display for ConfigErrors<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the configuration is invalid:")?;
+        for e in self.0 {
+            write!(f, "\n  - {e}")?;
+        }
+        Ok(())
+    }
+}
+
+/// [`ConfigErrors`] as a string.
+pub fn describe_errors(errors: &[SectionError]) -> String {
+    ConfigErrors(errors).to_string()
 }
 
 /// Why a section could not be read. It names the section and the variable,
@@ -408,6 +954,63 @@ pub fn read<T: EnvValue>(
     match env.get(variable) {
         None => Ok(None),
         Some(raw) => parse(section, variable, &raw).map(Some),
+    }
+}
+
+/// The first of `names` that is set, and its value: the canonical name
+/// first, then aliases.
+pub fn first_set<'a>(env: &Env, names: &[&'a str]) -> Option<(&'a str, String)> {
+    names.iter().find_map(|n| env.get(n).map(|v| (*n, v)))
+}
+
+/// [`read`] with aliases: the first of `names` that is set. A parse error
+/// names the variable that was used.
+pub fn read_any<T: EnvValue>(
+    env: &Env,
+    section: &'static str,
+    names: &[&str],
+) -> Result<Option<T>, SectionError> {
+    match first_set(env, names) {
+        None => Ok(None),
+        Some((name, raw)) => parse(section, name, &raw).map(Some),
+    }
+}
+
+/// [`read_list`] with aliases.
+pub fn read_list_any<T: EnvValue>(
+    env: &Env,
+    section: &'static str,
+    names: &[&str],
+    separator: &str,
+) -> Result<Option<Vec<T>>, SectionError> {
+    match first_set(env, names) {
+        None => Ok(None),
+        Some((name, raw)) => parse_list(section, name, &raw, separator).map(Some),
+    }
+}
+
+/// A required variable with aliases is unset: the error names the
+/// canonical variable (`names[0]`) and lists the aliases.
+pub fn missing_any(section: &'static str, names: &[&str]) -> SectionError {
+    match names {
+        [] => SectionError {
+            section,
+            variable: None,
+            message: "a required variable is not set".into(),
+        },
+        [one] => SectionError::missing(section, *one),
+        [first, rest @ ..] => SectionError::variable(
+            section,
+            *first,
+            format!(
+                "is required but not set (nor its alias{} {})",
+                if rest.len() > 1 { "es" } else { "" },
+                rest.iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ),
     }
 }
 
@@ -524,8 +1127,12 @@ pub(crate) fn edit<T: FromEnv>(f: impl Fn(&mut T) + Send + Sync + 'static) -> Ed
 pub(crate) struct SectionDecl {
     pub type_id: TypeId,
     pub name: &'static str,
+    pub type_name: &'static str,
     pub build: fn(&Env) -> Result<AnyValue, SectionError>,
     pub apply_env: fn(&mut AnyValue, &Env) -> Result<(), SectionError>,
+    pub fields: fn() -> &'static [FieldInfo],
+    pub values: fn(&AnyValue) -> Vec<FieldValue>,
+    pub check: fn(&Env) -> Vec<SectionError>,
     pub defaults: Vec<Edit>,
 }
 
@@ -534,11 +1141,18 @@ impl SectionDecl {
         SectionDecl {
             type_id: TypeId::of::<T>(),
             name: T::section_name(),
+            type_name: std::any::type_name::<T>(),
             build: |env| T::from_env(env).map(|t| Box::new(t) as AnyValue),
             apply_env: |any, env| match any.downcast_mut::<T>() {
                 Some(t) => t.apply_env(env),
                 None => Ok(()),
             },
+            fields: T::fields,
+            values: |any| match any.downcast_ref::<T>() {
+                Some(t) => t.field_values(),
+                None => Vec::new(),
+            },
+            check: T::check,
             defaults: Vec::new(),
         }
     }
@@ -581,17 +1195,114 @@ fn run_reader<R>(
     })
 }
 
+/// Run a report helper (`fields`, `field_values`, `check`); a panic gives
+/// `fallback`. Reports must never take the app down.
+fn quietly<R>(f: impl FnOnce() -> R, fallback: R) -> R {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or(fallback)
+}
+
+/// A section that was read: the value and its report.
+pub(crate) struct Built {
+    pub value: Result<AnyValue, SectionError>,
+    pub report: SectionReport,
+}
+
 /// Build one section: field defaults and env, then `defaults` (each tagged
-/// with who set it), then env again, then the app's `overrides`. Never
-/// panics: a panic in any step is a [`SectionError`].
+/// with the slice that set it), then env again, then the app's `overrides`.
+/// Never panics: a panic in any step is a [`SectionError`]. The report says
+/// where each field's value came from; on failure it lists every problem
+/// ([`FromEnv::check`]).
 pub(crate) fn build_section(
     decl: &SectionDecl,
     defaults: &[(String, Edit)],
     overrides: &[Edit],
     env: &Env,
-) -> Result<AnyValue, SectionError> {
+    declared_by: Vec<String>,
+) -> Built {
+    let fields: &'static [FieldInfo] = quietly(decl.fields, &[]);
+    let mut report = SectionReport {
+        name: decl.name,
+        type_name: decl.type_name,
+        declared_by,
+        fields: Vec::new(),
+        errors: Vec::new(),
+        type_id: decl.type_id,
+    };
+    match build_traced(decl, defaults, overrides, env, fields.len()) {
+        Ok((value, values, slice_set, code_set)) => {
+            report.fields = fields
+                .iter()
+                .enumerate()
+                .map(|(i, info)| {
+                    let source = if code_set[i] {
+                        ValueSource::Code
+                    } else if let Some(s) = env_source(env, info) {
+                        s
+                    } else if let Some(slice) = &slice_set[i] {
+                        ValueSource::SliceDefault {
+                            slice: slice.clone(),
+                        }
+                    } else {
+                        ValueSource::Default
+                    };
+                    FieldReport {
+                        info: *info,
+                        value: values.get(i).and_then(|v| v.text.clone()),
+                        source,
+                    }
+                })
+                .collect();
+            Built {
+                value: Ok(value),
+                report,
+            }
+        }
+        Err(e) => {
+            report.fields = fields
+                .iter()
+                .map(|info| FieldReport {
+                    info: *info,
+                    value: None,
+                    source: env_source(env, info).unwrap_or(ValueSource::Default),
+                })
+                .collect();
+            let mut errors = quietly(|| (decl.check)(env), Vec::new());
+            if !errors.contains(&e) {
+                // a panic, or a failing slice default / configure step
+                errors.insert(0, e.clone());
+            }
+            report.errors = errors;
+            Built {
+                value: Err(e),
+                report,
+            }
+        }
+    }
+}
+
+/// Where an env layer supplied one of the field's names, if any.
+fn env_source(env: &Env, info: &FieldInfo) -> Option<ValueSource> {
+    info.names().find_map(|n| env.source(n))
+}
+
+type Traced = (AnyValue, Vec<FieldValue>, Vec<Option<String>>, Vec<bool>);
+
+fn build_traced(
+    decl: &SectionDecl,
+    defaults: &[(String, Edit)],
+    overrides: &[Edit],
+    env: &Env,
+    n: usize,
+) -> Result<Traced, SectionError> {
+    let snap = |v: &AnyValue| {
+        let mut values = quietly(|| (decl.values)(v), Vec::new());
+        values.resize_with(n, || FieldValue::shown(None));
+        values
+    };
     let mut value = run_reader(decl.name, || (decl.build)(env))?;
+    let mut slice_set: Vec<Option<String>> = vec![None; n];
     if !defaults.is_empty() {
+        let mut prev = snap(&value);
         for (slice, f) in defaults {
             run_edit(
                 decl.name,
@@ -599,11 +1310,59 @@ pub(crate) fn build_section(
                 f,
                 &mut value,
             )?;
+            let now = snap(&value);
+            for (i, set) in slice_set.iter_mut().enumerate() {
+                if now[i] != prev[i] {
+                    *set = Some(slice.clone());
+                }
+            }
+            prev = now;
         }
         run_reader(decl.name, || (decl.apply_env)(&mut value, env))?;
     }
+    let before = snap(&value);
     for f in overrides {
         run_edit(decl.name, "`Jam::configure`", f, &mut value)?;
     }
-    Ok(value)
+    let after = snap(&value);
+    let code_set = (0..n).map(|i| before[i] != after[i]).collect();
+    Ok((value, after, slice_set, code_set))
+}
+
+/// Support code for `#[derive(Section)]`. Not public API.
+#[doc(hidden)]
+pub mod __private {
+    use std::fmt;
+
+    /// Shows a field value with `Display`, else `Debug`, else nothing,
+    /// picked at the derive's concrete type by autoref:
+    /// `(&&Show(&v)).__sandwich_show()`.
+    pub struct Show<'a, T: ?Sized>(pub &'a T);
+
+    pub trait ViaDisplay {
+        fn __sandwich_show(&self) -> Option<String>;
+    }
+    impl<T: fmt::Display + ?Sized> ViaDisplay for &&Show<'_, T> {
+        fn __sandwich_show(&self) -> Option<String> {
+            Some(self.0.to_string())
+        }
+    }
+
+    pub trait ViaDebug {
+        fn __sandwich_show(&self) -> Option<String>;
+    }
+    impl<T: fmt::Debug + ?Sized> ViaDebug for &Show<'_, T> {
+        fn __sandwich_show(&self) -> Option<String> {
+            Some(format!("{:?}", self.0))
+        }
+    }
+
+    pub trait ViaNothing {
+        fn __sandwich_show(&self) -> Option<String>;
+    }
+    impl<T: ?Sized> ViaNothing for Show<'_, T> {
+        fn __sandwich_show(&self) -> Option<String> {
+            None
+        }
+    }
 }

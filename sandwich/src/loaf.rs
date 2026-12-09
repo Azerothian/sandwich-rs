@@ -13,7 +13,9 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::chains::{
     panic_message, typed, AbortOnDrop, AnyHandler, BoxFuture, Chains, EventType, Handler, Snapshot,
 };
-use crate::config::{build_section, AnyValue, Edit, Env, FromEnv, SectionDecl};
+use crate::config::{
+    build_section, AnyValue, Edit, Env, FromEnv, SectionDecl, SectionError, SectionReport,
+};
 use crate::deps::{check_normalised, normalise, sort_by_dependency_info, Dependency, Normalised};
 use crate::error::{Error, LoadError};
 use crate::event::{events, Event, Key, Signal};
@@ -116,6 +118,49 @@ impl Jam {
     pub fn env(mut self, env: Env) -> Self {
         self.env = env;
         self
+    }
+
+    /// Read the `.env` file at `path` (the `dotenv` feature) as the lowest
+    /// layer of the jam's environment: the process environment and
+    /// [`Jam::with_env`] win over it. Several files can be loaded; the first
+    /// one loaded wins. The file is read now, so a missing file or a syntax
+    /// error fails here, naming the file and line but never the line's
+    /// text. See [`Jam::dotenv_optional`] for a file that may be missing.
+    ///
+    /// `${VAR}` references in the file are resolved by `dotenvy`: against
+    /// the process environment, then earlier lines of the same file. They
+    /// don't see [`Jam::with_env`] values, and they see the process
+    /// environment even in an [isolated](Jam::isolated_env) jam.
+    #[cfg(feature = "dotenv")]
+    pub fn dotenv(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::config::DotEnvError> {
+        self.env.dotenv(path)?;
+        Ok(self)
+    }
+
+    /// [`Jam::dotenv`], but a missing file is fine.
+    #[cfg(feature = "dotenv")]
+    pub fn dotenv_optional(
+        mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::config::DotEnvError> {
+        self.env.dotenv_optional(path)?;
+        Ok(self)
+    }
+
+    /// A jam for tests (the `testing` and `dotenv` features): named
+    /// `"test"`, [isolated](Jam::isolated_env) from the process
+    /// environment, with `dir/.env.testing` loaded if it exists. The dev
+    /// `.env` is never read. Pass `env!("CARGO_MANIFEST_DIR")`.
+    #[cfg(all(feature = "testing", feature = "dotenv"))]
+    pub fn for_testing(
+        dir: impl AsRef<std::path::Path>,
+    ) -> Result<Self, crate::config::DotEnvError> {
+        Jam::new("test")
+            .isolated_env()
+            .dotenv_optional(dir.as_ref().join(".env.testing"))
     }
 
     /// Change the config section `T` in code, after its defaults and the
@@ -227,6 +272,23 @@ pub struct LoadReport {
 }
 
 impl LoadReport {
+    /// Every config section error among the failures, once each (several
+    /// slices declaring one section fail with the same error). Slices that
+    /// failed only because a dependency failed are left out. For every
+    /// problem in a section, not only the first, see
+    /// [`Loaf::config_errors`].
+    pub fn section_errors(&self) -> Vec<&SectionError> {
+        let mut out: Vec<&SectionError> = Vec::new();
+        for f in &self.failures {
+            if let LoadError::Section { error, .. } = &f.error {
+                if !out.contains(&error) {
+                    out.push(error);
+                }
+            }
+        }
+        out
+    }
+
     /// The failure for `slice`, if it failed.
     pub fn failure(&self, slice: &str) -> Option<&LoadError> {
         self.failures
@@ -266,6 +328,8 @@ struct Inner {
     env: Env,
     overrides: Overrides,
     sections: RwLock<Sections>,
+    /// Every section declared or read, in that order.
+    registry: RwLock<Vec<SectionReport>>,
     state: RwLock<State>,
 }
 
@@ -316,6 +380,7 @@ impl Loaf {
                 env,
                 overrides,
                 sections: RwLock::new(HashMap::new()),
+                registry: RwLock::new(Vec::new()),
                 state: RwLock::new(state),
             }),
             depth: 0,
@@ -378,9 +443,10 @@ impl Loaf {
                         message: "`FromEnv::section_name` panicked".into(),
                     })
                 })?;
-                let value = build_section(&decl, &[], self.overrides(id), &self.inner.env)
-                    .map_err(Error::Section)?;
-                let value: Arc<dyn Any + Send + Sync> = Arc::from(value);
+                let built = build_section(&decl, &[], self.overrides(id), &self.inner.env, vec![]);
+                self.record(built.report);
+                let value: Arc<dyn Any + Send + Sync> =
+                    Arc::from(built.value.map_err(Error::Section)?);
                 self.inner
                     .sections
                     .write()
@@ -397,6 +463,74 @@ impl Loaf {
     /// The environment the jam's config sections read.
     pub fn env(&self) -> &Env {
         &self.inner.env
+    }
+
+    /// Every config section the jam declared (read at load) or read since
+    /// with [`Loaf::section`], in that order: its fields, each value as
+    /// text (secrets as `***`) and where it came from, and its errors.
+    pub fn sections(&self) -> Vec<SectionReport> {
+        self.registry().clone()
+    }
+
+    /// Every problem in every section in [`Loaf::sections`], one entry per
+    /// variable, in section order. Print them with
+    /// [`ConfigErrors`](crate::config::ConfigErrors).
+    pub fn config_errors(&self) -> Vec<SectionError> {
+        self.registry()
+            .iter()
+            .flat_map(|r| r.errors.iter().cloned())
+            .collect()
+    }
+
+    /// Every variable name set in the jam's environment (all layers),
+    /// sorted. Values are never exposed.
+    pub fn env_names(&self) -> Vec<String> {
+        self.inner.env.names()
+    }
+
+    /// Variables that start with `prefix` and are set, but that no field of
+    /// any section in [`Loaf::sections`] reads (by its name or an alias):
+    /// likely typos or leftovers.
+    pub fn unread_env_names(&self, prefix: &str) -> Vec<String> {
+        let registry = self.registry();
+        self.inner
+            .env
+            .names()
+            .into_iter()
+            .filter(|n| n.starts_with(prefix))
+            .filter(|n| {
+                !registry
+                    .iter()
+                    .flat_map(|r| &r.fields)
+                    .any(|f| f.info.reads(n))
+            })
+            .collect()
+    }
+
+    fn registry(&self) -> RwLockReadGuard<'_, Vec<SectionReport>> {
+        self.inner
+            .registry
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Add or replace the report for a section.
+    fn record(&self, report: SectionReport) {
+        let mut registry = self
+            .inner
+            .registry
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match registry.iter_mut().find(|r| r.type_id == report.type_id) {
+            Some(r) => {
+                let declared_by = std::mem::take(&mut r.declared_by);
+                *r = report;
+                if r.declared_by.is_empty() {
+                    r.declared_by = declared_by;
+                }
+            }
+            None => registry.push(report),
+        }
     }
 
     fn overrides(&self, id: TypeId) -> &[Edit] {
@@ -1090,7 +1224,20 @@ fn read_sections(loaf: &Loaf, toasts: &mut Vec<Toast>, failures: &mut Vec<SliceF
                     .flat_map(|d| d.defaults.iter().map(|f| (t.name.clone(), f.clone())))
             })
             .collect();
-        match build_section(decl, &defaults, loaf.overrides(decl.type_id), loaf.env()) {
+        let declared_by = toasts
+            .iter()
+            .filter(|t| t.sections.iter().any(|d| d.type_id == decl.type_id))
+            .map(|t| t.name.clone())
+            .collect();
+        let built = build_section(
+            decl,
+            &defaults,
+            loaf.overrides(decl.type_id),
+            loaf.env(),
+            declared_by,
+        );
+        loaf.record(built.report);
+        match built.value {
             Ok(value) => {
                 let value: AnyValue = value;
                 values.insert(decl.type_id, Arc::from(value));
