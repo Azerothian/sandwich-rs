@@ -136,8 +136,11 @@ pub fn derive_section(input: TokenStream) -> TokenStream {
 /// async fn empty_stock(loaf: Loaf) -> Result<(), Error> { Ok(()) }
 /// ```
 ///
-/// `jam = ..` is a function returning a `Jam` (called for each test) or any
-/// expression of type `Jam`. Every other argument is passed on to
+/// `jam = ..` is a function path (`configure`, `crate::setup::jam`), which
+/// is **called** for each test and must return a `Jam`, or any other
+/// expression of type `Jam` (`configure().with_env(..)`), used as is. A path
+/// to a `Jam` value doesn't work: it would be called too. The test function
+/// can't be generic. Every other argument is passed on to
 /// `#[tokio::test]`, so the test crate needs tokio with its `macros`
 /// feature. The function takes one `Loaf` parameter and may return a value
 /// (`Result<(), E>` for `?`).

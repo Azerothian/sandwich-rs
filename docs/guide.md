@@ -813,6 +813,11 @@ For each test, `#[sandwich::test]`:
    `assert!` still fails the test with its own message, and
    `#[should_panic]` works.
 
+`jam = configure` names a function, called once per test; any other
+expression (`configure().with_env(..)`) is used as the jam. If a test can
+hang, put the timeout inside the test body: a timeout wrapped around the
+whole test drops it without shutting the app down.
+
 Without the macro, call the function it wraps:
 
 ```rust

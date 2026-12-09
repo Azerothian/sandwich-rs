@@ -62,9 +62,14 @@ pub async fn load(jam: Jam) -> Loaf {
 ///   printed to stderr; after a normal body, it fails the test.
 ///
 /// Call it inside a tokio runtime (for example a `#[tokio::test]`).
+///
+/// Two cases don't shut down: if the future `run` returns is dropped (for
+/// example by a `tokio::time::timeout` around it), the body task is aborted
+/// but shutdown never runs; and a body that never finishes keeps the test
+/// waiting. Put a timeout **inside** the body if it can hang.
 pub async fn run<F, Fut, T>(jam: Jam, body: F) -> T
 where
-    F: FnOnce(Loaf) -> Fut,
+    F: FnOnce(Loaf) -> Fut + Send + 'static,
     Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
@@ -77,7 +82,10 @@ where
         }
         panic!("{msg}");
     }
-    let joined = AbortOnDrop(tokio::spawn(body(loaf.clone()))).await;
+    // call `body` inside the task too, so a panic while it builds its
+    // future is caught and the app still shuts down
+    let handle = loaf.clone();
+    let joined = AbortOnDrop(tokio::spawn(async move { body(handle).await })).await;
     let down = loaf.shutdown().await;
     match joined {
         Ok(value) => {

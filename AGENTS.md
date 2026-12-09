@@ -50,7 +50,8 @@ cargo run -p sw-notes --example notes
   `ignore`) in `register`.
 - Engine tests use the `dual!` macro (`sandwich/tests/common`), so each one
   runs under both `current_thread` and `multi_thread`.
-- Config sections never panic and never read or write the process
+- Config sections never panic (a panicking reader, parser or default is a
+  `SectionError`) and never read or write the process
   environment directly in tests: a missing or bad value is a
   `LoadError::Section` for each slice that declared it (only those) or an
   `Error::Section`, and errors never echo a `Secret` value. Precedence is

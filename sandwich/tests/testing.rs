@@ -60,6 +60,13 @@ dual! {
         assert_eq!(log.get(), ["init", "ready", "shutdown"]);
     }
 
+    async fn a_body_panicking_before_its_future_still_shuts_down() {
+        let log = Log::new();
+        let msg = panic_message(testing::run(configure(&log), early_panic)).await;
+        assert_eq!(msg, "before the future");
+        assert_eq!(log.get(), ["init", "ready", "shutdown"]);
+    }
+
     async fn every_load_failure_is_listed() {
         let jam = Jam::new("app")
             .slice(TestSlice::new("a").dep("missing-1"))
@@ -123,4 +130,9 @@ dual! {
         assert_eq!(testing::run(configure(&log), count).await, 1);
         assert_eq!(testing::run(configure(&log), count).await, 1);
     }
+}
+
+/// A body that panics while building its future, not inside it.
+fn early_panic(_loaf: Loaf) -> std::future::Ready<()> {
+    panic!("before the future")
 }

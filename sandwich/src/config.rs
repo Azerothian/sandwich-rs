@@ -563,15 +563,34 @@ pub(crate) fn run_edit(
     })
 }
 
+/// Run the section's own reader (`from_env` / `apply_env`, which include
+/// `EnvValue::parse_env` and `default = ..` expressions). A panic becomes a
+/// [`SectionError`]; its payload is left out, since it may hold a value.
+fn run_reader<R>(
+    name: &'static str,
+    f: impl FnOnce() -> Result<R, SectionError>,
+) -> Result<R, SectionError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| {
+        Err(SectionError {
+            section: name,
+            variable: None,
+            message: "the section reader (`FromEnv::from_env` / `apply_env`, a field's \
+                      `EnvValue::parse_env` or `default` expression) panicked"
+                .into(),
+        })
+    })
+}
+
 /// Build one section: field defaults and env, then `defaults` (each tagged
-/// with who set it), then env again, then the app's `overrides`.
+/// with who set it), then env again, then the app's `overrides`. Never
+/// panics: a panic in any step is a [`SectionError`].
 pub(crate) fn build_section(
     decl: &SectionDecl,
     defaults: &[(String, Edit)],
     overrides: &[Edit],
     env: &Env,
 ) -> Result<AnyValue, SectionError> {
-    let mut value = (decl.build)(env)?;
+    let mut value = run_reader(decl.name, || (decl.build)(env))?;
     if !defaults.is_empty() {
         for (slice, f) in defaults {
             run_edit(
@@ -581,7 +600,7 @@ pub(crate) fn build_section(
                 &mut value,
             )?;
         }
-        (decl.apply_env)(&mut value, env)?;
+        run_reader(decl.name, || (decl.apply_env)(&mut value, env))?;
     }
     for f in overrides {
         run_edit(decl.name, "`Jam::configure`", f, &mut value)?;

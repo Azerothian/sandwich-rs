@@ -17,3 +17,15 @@ error: #[sandwich::test] goes on an `async fn`
    |
 15 | fn not_async(_loaf: Loaf) {}
    | ^^
+
+error: a #[sandwich::test] function can't be generic or have a `where` clause
+  --> tests/ui/test_attr_bad.rs:18:17
+   |
+18 | async fn generic<T>(_loaf: Loaf) {}
+   |                 ^
+
+error: a #[sandwich::test] function can't be generic or have a `where` clause
+  --> tests/ui/test_attr_bad.rs:22:1
+   |
+22 | where
+   | ^^^^^

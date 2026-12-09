@@ -28,7 +28,8 @@ pub fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStrea
             "#[sandwich::test] needs a jam: `#[sandwich::test(jam = configure)]`",
         ));
     };
-    // a bare path is a function to call for each test
+    // a bare path is a function to call for each test; anything else is
+    // used as the jam itself
     let jam = match jam {
         Expr::Path(p) => quote_spanned!(p.span()=> #p()),
         other => quote!(#other),
@@ -44,6 +45,19 @@ pub fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStrea
         return Err(Error::new(
             f.sig.fn_token.span(),
             "#[sandwich::test] goes on an `async fn`",
+        ));
+    }
+    if !f.sig.generics.params.is_empty() || f.sig.generics.where_clause.is_some() {
+        let span = match (
+            &f.sig.generics.where_clause,
+            f.sig.generics.params.is_empty(),
+        ) {
+            (Some(w), true) => w.span(),
+            _ => f.sig.generics.span(),
+        };
+        return Err(Error::new(
+            span,
+            "a #[sandwich::test] function can't be generic or have a `where` clause",
         ));
     }
     let mut inputs = f.sig.inputs.iter();

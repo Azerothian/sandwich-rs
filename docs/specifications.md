@@ -405,15 +405,27 @@ a slice default sets it.
 
 **When sections are read.** Sections declared with `Registrar::section` /
 `section_defaults` (or `#[slice(sections(..))]`) are read once in
-`load()`, after every slice is built and before the requirement cascade
-(§4.1), in first-declared order, and cached. If one can't be read, **every
+`load()`, after the first requirement cascade and before the `LOAD`
+handlers (§4.1), in first-declared order, and cached. Only slices still
+loaded at that point take part: a slice already dropped for a missing
+dependency adds no defaults and is not failed for the section. Sections are
+read before `LOAD` so `LOAD` handlers can use them, so a slice that later
+fails in `LOAD` has already added its defaults. If one can't be read, **every
 slice that declared it** fails with `LoadError::Section { slice, error }`,
 and the cascade fails slices that require them. Slices that did not declare
 it are not affected. A section nobody declared is read the first time
 `Loaf::section::<T>()` (or a `Section<T>` parameter) asks for it, with no
 slice defaults, and cached; failure is `Err(Error::Section(error))`. A
-panic in a defaults or `configure` closure is a `SectionError`, not a
-panic.
+declared section that failed at load is not cached, so a later
+`Loaf::section::<T>()` reads it again the lazy way, from the environment
+and `Jam::configure` only, without the slices' defaults.
+
+**Panics.** Reading a section never panics. A panic in the section's reader
+(`from_env` / `apply_env`, a field's `EnvValue::parse_env`, or a
+`default = ..` expression) is a `SectionError` saying the reader panicked,
+**without** the panic's message, which may hold the value. A panic in a
+slice's defaults or a `configure` closure is a `SectionError` that includes
+the message.
 
 **Errors.** `SectionError { section, variable: Option<String>, message }`
 names the section and the variable. A value that doesn't parse is quoted in
@@ -449,14 +461,14 @@ in this order:
    - Key types are checked and bound (§2.3). A conflict fails the slice with
      `EventTypeMismatch`.
 
-   Then the config sections the built slices declared are read (§3.6). A
-   section that can't be read fails every slice that declared it with
-   `LoadError::Section`.
 2. **Resolve typed dependencies.** Each `Dependency::slice::<S>()` becomes the
    name of the first built slice of type `S`. If there is none, it becomes
    `S`'s type name, which then counts as missing.
 3. **Normalise** each slice's dependencies (§5.2).
-4. **Cascade** the requirement checks (§5.4).
+4. **Cascade** the requirement checks (§5.4). Then the config sections the
+   remaining slices declared are read (§3.6); a section that can't be read
+   fails every remaining slice that declared it with `LoadError::Section`,
+   and the cascade runs again.
 5. **Allow.** Every surviving slice's `allow` keys are added to the allow
    list.
 6. **Expose.** Surviving slices become visible to `Loaf::get`, so `LOAD`
@@ -557,7 +569,14 @@ argument other than `jam` is passed on to it) whose body is
 `testing::run(jam, inner).await`, where `inner` is the test's own body as an
 `async fn` with the same parameter and return type. `jam = path` calls the
 function for each test; any other expression is used as is. The test crate
-needs tokio with its `macros` feature.
+needs tokio with its `macros` feature. A generic test function or one with
+a `where` clause is a compile error. `jam = path` always calls the path, so
+it must name a function.
+
+**Not covered.** If the future `run` returns is dropped (for example by a
+`tokio::time::timeout` around it), the body task is aborted but shutdown
+does not run. A body that never finishes keeps the test waiting; put a
+timeout inside the body if it can hang.
 
 ---
 
@@ -1133,8 +1152,8 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/context.rs` | App context (§3.3): reading it from `LOAD` and lifecycle handlers, missing values, replacement, shared `Arc`s; cross-slice `get` / `get_named`, including from `LOAD` and for failed slices |
 | `sandwich/tests/properties.rs` | Randomized, seeded invariants: the raw sort over 500 random DAGs and 500 random cycles; 150 random slice graphs per runtime flavour, checking load/failure partitioning, the cascade, crumb membership and order, reverse `SHUTDOWN`, that the lifecycle follows the crumbs, and that loading is deterministic |
 | `sandwich/tests/handlers.rs` | Handler parameters (§3.5) through `Registrar::handle`: every built-in parameter, a custom `FromCall`, typed closures, 8 parameters, a missing context or slice, a failing or panicking parameter, mixing `handle` with `on` |
-| `sandwich/tests/config.rs` | Config sections (§3.6): field defaults, parsing (`Duration`, `bool`, lists, `Option`), empty values, the precedence order (field default, slice defaults in input order, env, `Jam::configure`), caching, a missing or bad value failing every declaring slice and cascading, slices that don't declare it unaffected, lazy reads and their errors, panicking defaults, the `Section<T>` parameter, env isolation between 16 parallel jams, secrets hidden from `Debug` and errors |
-| `sandwich/tests/testing.rs` | The harness (§4.5): lifecycle order around the body, shutdown after a body panic with the panic kept, every load failure listed, a failed start shutting down, `start_fails`, `load_fails`, a fresh app per run |
+| `sandwich/tests/config.rs` | Config sections (§3.6): field defaults, parsing (`Duration`, `bool`, lists, `Option`), empty values, the precedence order (field default, slice defaults in input order, env, `Jam::configure`), caching, a missing or bad value failing every declaring slice and cascading, slices that don't declare it unaffected, lazy reads and their errors, panicking defaults, a panicking `from_env` / `parse_env` (value not shown) / `default` expression as load failures, slices dropped for a missing dependency adding no defaults, the `Section<T>` parameter, env isolation between 16 parallel jams, secrets hidden from `Debug` and errors |
+| `sandwich/tests/testing.rs` | The harness (§4.5): lifecycle order around the body, shutdown after a body panic (inside the future, or while building it) with the panic kept, every load failure listed, a failed start shutting down, `start_fails`, `load_fails`, a fresh app per run |
 | `sandwich-macros/tests/test_attr.rs` | `#[sandwich::test]` with a function or an expression jam, tokio arguments, `-> Result`, `#[should_panic]`; `#[slice(sections(..))]`; `#[derive(Section)]` with a prefix |
 | `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every parameter shape, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |
 | `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4, including the compiler's key/handler mismatch messages; bad `#[derive(Section)]` and `#[sandwich::test]` arguments, and a field type without `EnvValue` |

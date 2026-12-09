@@ -370,7 +370,14 @@ impl Loaf {
         let any = match cached {
             Some(any) => any,
             None => {
-                let decl = SectionDecl::of::<T>();
+                // a hand-written `section_name` could panic too
+                let decl = std::panic::catch_unwind(SectionDecl::of::<T>).map_err(|_| {
+                    Error::Section(crate::config::SectionError {
+                        section: std::any::type_name::<T>(),
+                        variable: None,
+                        message: "`FromEnv::section_name` panicked".into(),
+                    })
+                })?;
                 let value = build_section(&decl, &[], self.overrides(id), &self.inner.env)
                     .map_err(Error::Section)?;
                 let value: Arc<dyn Any + Send + Sync> = Arc::from(value);
@@ -933,7 +940,6 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
         });
     }
     loaf.write().types = types;
-    read_sections(&loaf, &mut toasts, &mut failures);
 
     // resolve typed dependencies, then normalise
     let by_type: Vec<(TypeId, String)> =
@@ -953,6 +959,12 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
             .collect();
         t.deps = normalise(&t.name, deps);
     }
+    cascade(&mut toasts, &mut failures);
+
+    // config sections, from the slices still in: a slice dropped for a
+    // missing dependency adds no defaults. A section failure drops its
+    // slices, so cascade again.
+    read_sections(&loaf, &mut toasts, &mut failures);
     cascade(&mut toasts, &mut failures);
 
     // `allow` on any slice applies to all slices

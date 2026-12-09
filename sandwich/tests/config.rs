@@ -246,6 +246,48 @@ dual! {
         assert!(msg.contains("panicked") && msg.contains("nope"), "{msg}");
     }
 
+    // a panicking reader fails the declaring slice instead of panicking load()
+    async fn a_panicking_from_env_is_a_load_failure() {
+        let (_, report) = load(jam().slice(Needs::<PanicsInFromEnv>::new("p")).slice(TestSlice::new("ok"))).await;
+        assert_eq!(report.loaded, ["ok"]);
+        let msg = report.failure("p").expect("failed").to_string();
+        assert!(msg.contains("section reader") && msg.contains("panicked"), "{msg}");
+    }
+
+    async fn a_panicking_parse_env_is_a_load_failure() {
+        let (_, report) = load(jam().with_env("LEVEL", "hunter2").slice(Needs::<Levels>::new("p"))).await;
+        let msg = report.failure("p").expect("failed").to_string();
+        assert!(msg.contains("panicked"), "{msg}");
+        assert!(!msg.contains("hunter2"), "{msg}");
+    }
+
+    async fn a_panicking_default_expression_is_a_load_failure() {
+        let (_, report) = load(jam().slice(Needs::<PanicsInDefault>::new("p"))).await;
+        let msg = report.failure("p").expect("failed").to_string();
+        assert!(msg.contains("panicked"), "{msg}");
+    }
+
+    async fn a_panicking_reader_read_lazily_is_an_error() {
+        let (loaf, _) = load(jam()).await;
+        assert!(matches!(loaf.section::<PanicsInFromEnv>(), Err(Error::Section(_))));
+    }
+
+    // a slice dropped for a missing dependency adds no defaults, and isn't
+    // failed for the section either
+    async fn dropped_slices_add_no_section_defaults() {
+        let (loaf, report) = load(
+            jam()
+                .slice(DependsOnMissing)
+                .slice(Needs::<Http>::new("web")),
+        )
+        .await;
+        assert!(matches!(report.failure("needs-missing"), Some(LoadError::MissingDependency { .. })));
+        assert_eq!(loaf.section::<Http>().unwrap().host, "localhost");
+
+        let (_, report) = load(jam().with_env("HTTP_PORT", "bad").slice(DependsOnMissing)).await;
+        assert!(matches!(report.failure("needs-missing"), Some(LoadError::MissingDependency { .. })));
+    }
+
     async fn handlers_take_a_section_parameter() {
         let log = Log::new();
         let l = log.clone();
@@ -409,4 +451,51 @@ fn a_bad_string_default_is_an_error_not_a_panic() {
     }
     let err = Bad::from_env(&sandwich::Env::isolated()).unwrap_err();
     assert_eq!(err.variable.as_deref(), Some("BAD_PORT"));
+}
+
+/// A hand-written section whose reader panics.
+struct PanicsInFromEnv;
+impl FromEnv for PanicsInFromEnv {
+    fn from_env(_: &sandwich::Env) -> Result<Self, SectionError> {
+        panic!("from_env unwrapped a None")
+    }
+    fn apply_env(&mut self, _: &sandwich::Env) -> Result<(), SectionError> {
+        Ok(())
+    }
+}
+
+/// A field type whose parser panics, with the value in the message.
+struct Level;
+impl EnvValue for Level {
+    fn parse_env(s: &str) -> Result<Self, String> {
+        panic!("bad level {s}")
+    }
+}
+
+#[derive(Section)]
+struct Levels {
+    #[env("LEVEL")]
+    _level: Level,
+}
+
+fn exploding_default() -> u16 {
+    panic!("no default today")
+}
+
+#[derive(Section)]
+struct PanicsInDefault {
+    #[env("UNSET_PORT", default = exploding_default())]
+    _port: u16,
+}
+
+/// Sets a section default, but requires a slice that is never loaded.
+struct DependsOnMissing;
+impl Slice for DependsOnMissing {
+    fn name(&self) -> &str {
+        "needs-missing"
+    }
+    fn register(self: Arc<Self>, r: &mut Registrar<Self>) {
+        r.depends("missing");
+        r.section_defaults::<Http>(|h| h.host = "dropped".into());
+    }
 }
