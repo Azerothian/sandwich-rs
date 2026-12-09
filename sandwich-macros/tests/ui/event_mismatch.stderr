@@ -6,7 +6,7 @@ error[E0277]: this method can't handle an `Event<u32, ()>`
    |
    = help: the trait `EventHandler<S, u32, (), _>` is not implemented for fn item `fn(Arc<S>, u32) -> impl Future<Output = Result<String, sandwich::Error>> {S::price}`
    = note: an `Event<u32, ()>` handler is `async fn(self: Arc<Self>, .., prev: u32) -> Result<u32, Error>`
-   = note: `..` is up to 8 of: `Ctx<()>`, `Arc<()>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<()>`
+   = note: `..` is up to 8 of: `Ctx<()>`, `Arc<()>`, `Loaf`, `Context<T>`, `Section<T>`, `Dep<S>`, or a type implementing `FromCall<()>`
 help: the trait `Handles<S, H, M>` is conditionally implemented for `Event<T, A>`
   --> $WORKSPACE/sandwich/src/handler.rs
    |

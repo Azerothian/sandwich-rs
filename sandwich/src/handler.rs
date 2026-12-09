@@ -54,7 +54,7 @@ use crate::slice::{handler, Ctx, Registrar, Slice};
 #[diagnostic::on_unimplemented(
     message = "`{Self}` can't be a handler parameter for a key whose args are `{A}`",
     label = "the engine can't fill in this parameter",
-    note = "handler parameters can be `Ctx<{A}>`, `Arc<{A}>` (the args), `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<{A}>`",
+    note = "handler parameters can be `Ctx<{A}>`, `Arc<{A}>` (the args), `Loaf`, `Context<T>`, `Section<T>`, `Dep<S>`, or a type implementing `FromCall<{A}>`",
     note = "an event handler takes the previous value as its last parameter"
 )]
 pub trait FromCall<A>: Sized + Send + 'static {
@@ -173,7 +173,7 @@ impl<A: Send + Sync + 'static, S: Slice> FromCall<A> for Dep<S> {
     message = "this method can't handle a `Signal<{A}>`",
     label = "its parameters or return type don't fit `Signal<{A}>`",
     note = "a `Signal<{A}>` handler is `async fn(self: Arc<Self>, ..) -> Result<(), Error>`",
-    note = "`..` is up to 8 of: `Ctx<{A}>`, `Arc<{A}>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<{A}>`"
+    note = "`..` is up to 8 of: `Ctx<{A}>`, `Arc<{A}>`, `Loaf`, `Context<T>`, `Section<T>`, `Dep<S>`, or a type implementing `FromCall<{A}>`"
 )]
 pub trait SignalHandler<S, A, M>: Send + Sync + 'static {
     #[doc(hidden)]
@@ -192,7 +192,7 @@ pub trait SignalHandler<S, A, M>: Send + Sync + 'static {
     message = "this method can't handle an `Event<{T}, {A}>`",
     label = "its parameters or return type don't fit `Event<{T}, {A}>`",
     note = "an `Event<{T}, {A}>` handler is `async fn(self: Arc<Self>, .., prev: {T}) -> Result<{T}, Error>`",
-    note = "`..` is up to 8 of: `Ctx<{A}>`, `Arc<{A}>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<{A}>`"
+    note = "`..` is up to 8 of: `Ctx<{A}>`, `Arc<{A}>`, `Loaf`, `Context<T>`, `Section<T>`, `Dep<S>`, or a type implementing `FromCall<{A}>`"
 )]
 pub trait EventHandler<S, T, A, M>: Send + Sync + 'static {
     #[doc(hidden)]
@@ -274,7 +274,7 @@ impl_handlers!(P1, P2, P3, P4, P5, P6, P7, P8);
     label = "its parameters or return type don't fit `{Self}`",
     note = "a `Signal<A>` handler is `async fn(self: Arc<Self>, ..) -> Result<(), Error>`",
     note = "an `Event<T, A>` handler is `async fn(self: Arc<Self>, .., prev: T) -> Result<T, Error>`",
-    note = "`..` is any of: `Ctx<A>`, `Arc<A>`, `Loaf`, `Context<T>`, `Dep<S>`, or a type implementing `FromCall<A>`"
+    note = "`..` is any of: `Ctx<A>`, `Arc<A>`, `Loaf`, `Context<T>`, `Section<T>`, `Dep<S>`, or a type implementing `FromCall<A>`"
 )]
 pub trait Handles<S: Slice, H, M> {
     #[doc(hidden)]

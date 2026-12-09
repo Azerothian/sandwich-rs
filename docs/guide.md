@@ -14,7 +14,7 @@ exact rules behind each feature, follow the links to the
 6. [The lifecycle](#6-the-lifecycle)
 7. [Dependencies and ordering](#7-dependencies-and-ordering)
 8. [Crumbs: which events are active](#8-crumbs-which-events-are-active)
-9. [App config and talking to other slices](#9-app-config-and-talking-to-other-slices)
+9. [App config and talking to other slices](#9-app-config-and-talking-to-other-slices) (including [config from the environment](#94-config-from-the-environment))
 10. [Slice state](#10-slice-state)
 11. [Errors](#11-errors)
 12. [Adding handlers at runtime](#12-adding-handlers-at-runtime)
@@ -75,7 +75,8 @@ sandwich = { path = "../sandwich-rs/sandwich", features = ["macros"] }
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
-| `macros` | off | The `#[slice]` attribute macro (`sandwich::slice`). It pulls in `syn` and `quote` at compile time only. Without it, you write `impl Slice` by hand ([§4.2](#42-by-hand)). |
+| `macros` | off | The `#[slice]` attribute macro (`sandwich::slice`) and `#[derive(Section)]` for config sections ([§9.4](#94-config-from-the-environment)). It pulls in `syn` and `quote` at compile time only. Without it, you write `impl Slice` (and `impl FromEnv`) by hand ([§4.2](#42-by-hand)). |
+| `testing` | off | `sandwich::testing`, a fresh app per test that always shuts down, and with `macros` also `#[sandwich::test]` ([§14](#14-testing-slices)). No extra dependencies. Turn it on in `[dev-dependencies]`. |
 
 The guide uses the macro. Every macro example has an equivalent hand-written
 form.
@@ -521,6 +522,103 @@ tool for letting several slices contribute to one value; `sw-sea-orm` uses
 one to collect database entities from every slice. See
 `sandwich/examples/app.rs` for both styles together.
 
+### 9.4 Config from the environment
+
+Settings that come from environment variables (ports, URLs, keys) go in a
+**config section**: a struct with `#[derive(Section)]`, one `#[env(..)]`
+per field.
+
+```rust
+use std::time::Duration;
+use sandwich::{Secret, Section};
+
+#[derive(Debug, Clone, Section)]
+#[section(name = "shop", prefix = "SHOP_")]
+pub struct Shop {
+    #[env("PORT", default = 8080)]                       // SHOP_PORT, default 8080
+    pub port: u16,
+    #[env("CURRENCIES", default = "AUD", separator = "|")]
+    pub currencies: Vec<String>,                         // "AUD|NZD"
+    #[env("CART_TTL", default = "30m")]                  // 30, 30s, 500ms, 5m, 1h, 7d
+    pub cart_ttl: Duration,
+    #[env("API_KEY")]                                    // no default: required
+    pub api_key: Secret<String>,                         // never printed
+    #[env("BANNER")]
+    pub banner: Option<String>,                          // None when unset
+}
+```
+
+- A string `default` is parsed like the variable (`"30m"`, `"AUD|NZD"`);
+  any other `default` is a value of the field's type.
+- A field with no `default` is required, unless it is an `Option` (unset
+  is `None`) or a `Vec` (unset is empty). An empty variable counts as
+  unset.
+- Durations are whole seconds, or a whole number with `ms`, `s`, `m`, `h`
+  or `d`.
+- `Secret<T>` prints as `***` in `Debug` and is left out of error
+  messages; read it with `.expose()`.
+- For your own field types, implement `sandwich::config::EnvValue` (one
+  `parse_env(&str)` function).
+
+A slice that needs the section **declares** it, so a missing or bad value
+fails that slice at load, in the `LoadReport`, instead of in the middle of a
+request. It can also set its own defaults:
+
+```rust
+#[slice(name = "checkout", sections(Shop))]
+impl Checkout {
+    #[register]
+    fn defaults(self: &Arc<Self>, r: &mut Registrar<Self>) {
+        r.section_defaults::<Shop>(|s| s.banner = Some("Welcome!".into()));
+    }
+
+    #[on(events::READY)]
+    async fn ready(self: Arc<Self>, shop: Section<Shop>) -> Result<(), Error> {
+        println!("listening on {}", shop.port);
+        Ok(())
+    }
+}
+```
+
+By hand, that is `r.section::<Shop>()` or `r.section_defaults::<Shop>(..)`
+in `register`. Outside a handler, read it with `loaf.section::<Shop>()?`
+(an `Arc<Shop>`).
+
+The app has the last word, in code:
+
+```rust
+let (loaf, report) = Jam::new("shop")
+    .slice(Checkout)
+    .configure::<Shop>(|s| s.cart_ttl = s.cart_ttl.min(Duration::from_secs(3600)))
+    .load()
+    .await?;
+```
+
+Each value comes from, lowest to highest:
+
+| | Source | Example |
+| --- | --- | --- |
+| 1 | the field's `default` | `default = 8080` |
+| 2 | each declaring slice's `section_defaults`, in slice order | `s.port = 3000` |
+| 3 | the environment variable | `SHOP_PORT=9000` |
+| 4 | the app's `Jam::configure` | `s.port = 443` |
+
+With `SHOP_PORT=9000` set and the four lines above, `port` is `443`;
+without the `configure` it is `9000`; without the variable too, `3000`.
+
+Sections are read once and cached. If `SHOP_API_KEY` is unset, or
+`SHOP_PORT=eighty`, `checkout` (and every other slice that declared `Shop`)
+is in `report.failures` with `LoadError::Section`, naming the section, the
+variable and the slice; slices that don't use `Shop` load normally. A
+section no slice declared is read the first time someone asks for it, and
+a problem is an `Error::Section`.
+
+The jam reads the process environment by default. `Jam::with_env(name,
+value)`, `with_envs([..])` and `without_env(name)` change what this jam
+sees without touching the process, and `isolated_env()` ignores the process
+environment entirely; tests use them ([§14](#14-testing-slices)).
+`sandwich/examples/settings.rs` puts all of this together.
+
 ---
 
 ## 10. Slice state
@@ -669,29 +767,94 @@ The repository's `slices/` directory follows this layout. `sw-sea-orm` and
 
 ## 14. Testing slices
 
-Load only the slices under test, and replace their dependencies with small
-test slices:
+Turn on the `testing` feature for tests:
+
+```toml
+[dev-dependencies]
+sandwich = { git = "https://github.com/Azerothian/sandwich-rs", features = ["macros", "testing"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+```
+
+Write **one** function that builds the app under test, and give every test
+a fresh app from it:
+
+```rust
+use sandwich::{Jam, Loaf};
+
+fn configure() -> Jam {
+    Jam::new("test")
+        .isolated_env()                        // ignore variables on this machine
+        .with_env("SHOP_API_KEY", "test-key")
+        .context(AppConfig { currency: "AUD".into() })
+        .slice(Inventory::new(5))
+        .slice(Checkout)
+}
+
+#[sandwich::test(jam = configure)]
+async fn checkout_sells_stock(loaf: Loaf) {
+    assert!(loaf.get::<Inventory>().unwrap().take(4).is_err());   // 2 already sold
+}
+
+// adjust the jam for one test; extra arguments go to #[tokio::test]
+#[sandwich::test(jam = configure().with_env("SHOP_PORT", "0"), flavor = "multi_thread")]
+async fn binds_any_port(loaf: Loaf) -> Result<(), Error> {
+    assert_eq!(loaf.section::<Shop>()?.port, 0);
+    Ok(())
+}
+```
+
+For each test, `#[sandwich::test]`:
+
+1. loads the jam. If any slice failed, the test fails with **every** failure
+   listed, one per line;
+2. starts it (a start error fails the test, after shutting down);
+3. runs your function with the `Loaf`;
+4. **always** shuts it down, even if your function panicked. A failing
+   `assert!` still fails the test with its own message, and
+   `#[should_panic]` works.
+
+Without the macro, call the function it wraps:
 
 ```rust
 #[tokio::test]
 async fn checkout_sells_stock() {
-    let (loaf, report) = Jam::new("test")
-        .context(AppConfig { currency: "AUD".into() })
-        .slice(Inventory::new(5))
-        .slice(Checkout)
-        .load()
-        .await
-        .unwrap();
-    assert!(report.failures.is_empty());
-
-    loaf.start().await.unwrap();
-    assert!(loaf.get::<Inventory>().unwrap().take(4).is_err());   // 2 already sold
+    sandwich::testing::run(configure(), |loaf: Loaf| async move {
+        assert!(loaf.get::<Checkout>().is_some());
+    })
+    .await;
 }
 ```
 
-Useful checks:
+**Tests where boot must fail:**
 
-- `report.failures` / `report.failure("name")` for dependency wiring.
+```rust
+use sandwich::{testing, LoadError};
+
+#[tokio::test]
+async fn a_missing_key_fails_checkout() {
+    let failures = testing::load_fails(configure().without_env("SHOP_API_KEY")).await;
+    assert!(matches!(&failures[0].error, LoadError::Section { slice, .. } if slice == "checkout"));
+}
+
+#[tokio::test]
+async fn an_unreachable_database_fails_start() {
+    let err = testing::start_fails(configure().with_env("DB_URL", "postgres://nowhere")).await;
+    assert!(err.to_string().contains("connect"));
+}
+```
+
+`load_fails` returns the `LoadReport` failures; `start_fails` loads (every
+slice must load), starts, shuts down, and returns the start error.
+
+**Environment variables in tests.** Set them on the jam with `with_env`,
+never with `std::env::set_var`: tests run in parallel, and the process
+environment is shared by all of them. A jam's variables are seen only by
+that jam.
+
+Other useful checks:
+
+- `report.failures` / `report.failure("name")` for dependency wiring, when
+  you call `jam.load()` yourself.
 - `loaf.crumb(EVENT)` for the handler order of an event.
 - `loaf.execute(..)` / `loaf.emit(..)` to drive a single event without the
   whole lifecycle.

@@ -11,6 +11,9 @@ publish.workspace = true
 # `#[slice]` attribute macro (re-exported as `sandwich::slice`). Off by
 # default so the engine itself has no dependencies.
 macros = ["dep:sandwich-macros"]
+# `sandwich::testing`: a fresh app per test that always shuts down, plus
+# `#[sandwich::test]` when `macros` is on too. No extra dependencies.
+testing = []
 
 [dependencies]
 # Handlers run as tokio tasks: `all` / `emit_all` run them in parallel, and a
@@ -28,3 +31,9 @@ sw-module3 = { workspace = true }
 
 [lints]
 workspace = true
+
+[[example]]
+name = "settings"
+required-features = ["macros"]
+# run its tests with `cargo test`; they need the `testing` feature too
+test = true

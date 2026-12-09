@@ -1,4 +1,4 @@
-error: unknown argument: expected `name = ..`, `depends(..)`, `allow(..)` or `ignore(..)`
+error: unknown argument: expected `name = ..`, `depends(..)`, `allow(..)`, `ignore(..)` or `sections(..)`
  --> tests/ui/unknown_arg.rs:7:21
   |
 7 | #[slice(name = "s", requires("x"))]

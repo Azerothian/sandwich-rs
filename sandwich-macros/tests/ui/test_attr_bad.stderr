@@ -1,0 +1,19 @@
+error: #[sandwich::test] needs a jam: `#[sandwich::test(jam = configure)]`
+ --> tests/ui/test_attr_bad.rs:8:1
+  |
+8 | #[sandwich::test]
+  | ^^^^^^^^^^^^^^^^^
+  |
+  = note: this error originates in the attribute macro `sandwich::test` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error: a #[sandwich::test] function takes one parameter, the `Loaf`: `async fn name(loaf: Loaf)`
+  --> tests/ui/test_attr_bad.rs:12:10
+   |
+12 | async fn no_param() {}
+   |          ^^^^^^^^
+
+error: #[sandwich::test] goes on an `async fn`
+  --> tests/ui/test_attr_bad.rs:15:1
+   |
+15 | fn not_async(_loaf: Loaf) {}
+   | ^^

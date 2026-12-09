@@ -34,6 +34,7 @@
 //! ```
 
 mod chains;
+pub mod config;
 pub mod deps;
 mod error;
 mod event;
@@ -41,8 +42,11 @@ pub mod graph;
 mod handler;
 mod loaf;
 mod slice;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use chains::BoxFuture;
+pub use config::{Env, FromEnv, Secret, Section, SectionError};
 pub use deps::{Dependency, DependencyInfo, Rules};
 pub use error::{CycleError, Error, LoadError, ResultExt, Source};
 pub use event::{events, Event, Key, Signal};
@@ -55,3 +59,16 @@ pub use slice::{Ctx, Registrar, Slice};
 /// Needs the `macros` feature. See the `sandwich-macros` crate docs.
 #[cfg(feature = "macros")]
 pub use sandwich_macros::slice;
+
+/// Derive [`FromEnv`] for a config section struct, with `#[env("NAME")]`
+/// fields.
+///
+/// Needs the `macros` feature. See the `sandwich-macros` crate docs.
+#[cfg(feature = "macros")]
+pub use sandwich_macros::Section;
+
+/// Run an async test against a fresh app: `#[sandwich::test(jam = configure)]`.
+///
+/// Needs the `macros` and `testing` features; see [`testing`].
+#[cfg(all(feature = "macros", feature = "testing"))]
+pub use sandwich_macros::test;

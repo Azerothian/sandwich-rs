@@ -20,6 +20,7 @@ cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo run -p sandwich --example complex
 cargo run -p sandwich --example app
+cargo test -p sandwich --all-features --example settings
 cargo run -p sw-notes --example notes
 ```
 
@@ -49,6 +50,16 @@ cargo run -p sw-notes --example notes
   `ignore`) in `register`.
 - Engine tests use the `dual!` macro (`sandwich/tests/common`), so each one
   runs under both `current_thread` and `multi_thread`.
+- Config sections never panic and never read or write the process
+  environment directly in tests: a missing or bad value is a
+  `LoadError::Section` for each slice that declared it (only those) or an
+  `Error::Section`, and errors never echo a `Secret` value. Precedence is
+  field default < slice `section_defaults` < env < `Jam::configure`. Keep
+  the tests in `sandwich/tests/config.rs` that pin these.
+- The `testing` harness always shuts the app down, including after a panic
+  in the test body, and lists every load failure. It stays behind the
+  `testing` feature with no extra dependencies. Keep the tests in
+  `sandwich/tests/testing.rs` that pin these.
 - Keep `sw-sea-orm` and `sw-notes` out of `default-members`.
 - Ported tests track sandwich commit `223a80a` (package 1.1.1). Don't port
   upstream v2 features (hooks, context, chain control) without a plan update.

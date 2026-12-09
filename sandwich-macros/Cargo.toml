@@ -16,7 +16,7 @@ quote = "1"
 syn = { version = "3", features = ["full"] }
 
 [dev-dependencies]
-sandwich = { workspace = true, features = ["macros"] }
+sandwich = { workspace = true, features = ["macros", "testing"] }
 tokio = { workspace = true, features = ["rt", "macros", "rt-multi-thread"] }
 trybuild = "1"
 

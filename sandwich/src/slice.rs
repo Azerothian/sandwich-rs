@@ -6,6 +6,7 @@ use std::future::Future;
 use std::sync::Arc;
 
 use crate::chains::{AnyHandler, BoxFuture, EventType, Handler};
+use crate::config::{self, FromEnv, SectionDecl};
 use crate::deps::Dependency;
 use crate::error::{Error, LoadError};
 use crate::event::{Event, Key, Signal};
@@ -42,6 +43,7 @@ pub struct Registrar<S: Slice> {
     pub(crate) deps: Vec<Dependency>,
     pub(crate) allow: Vec<&'static str>,
     pub(crate) ignore: Vec<&'static str>,
+    pub(crate) sections: Vec<SectionDecl>,
     pub(crate) errors: Vec<LoadError>,
 }
 
@@ -147,6 +149,45 @@ impl<S: Slice> Registrar<S> {
         self
     }
 
+    /// Declare that this slice needs the config section `T`. `load()` reads
+    /// it before any `LOAD` handler runs; if a required variable is unset or
+    /// a value doesn't parse, this slice fails with
+    /// [`LoadError::Section`](crate::LoadError::Section) (and so does every
+    /// other slice that declared `T`). Slices that don't declare it are not
+    /// affected.
+    pub fn section<T: FromEnv>(&mut self) -> &mut Self {
+        self.section_decl::<T>();
+        self
+    }
+
+    /// Declare the config section `T` (as [`Registrar::section`]) and set
+    /// this slice's defaults for it. They override the fields' own defaults;
+    /// the environment and [`Jam::configure`](crate::Jam::configure) override
+    /// them.
+    ///
+    /// ```ignore
+    /// r.section_defaults::<Http>(|h| h.port = 3000);
+    /// ```
+    pub fn section_defaults<T: FromEnv>(
+        &mut self,
+        f: impl Fn(&mut T) + Send + Sync + 'static,
+    ) -> &mut Self {
+        self.section_decl::<T>().defaults.push(config::edit(f));
+        self
+    }
+
+    fn section_decl<T: FromEnv>(&mut self) -> &mut SectionDecl {
+        let id = TypeId::of::<T>();
+        let i = match self.sections.iter().position(|d| d.type_id == id) {
+            Some(i) => i,
+            None => {
+                self.sections.push(SectionDecl::of::<T>());
+                self.sections.len() - 1
+            }
+        };
+        &mut self.sections[i]
+    }
+
     /// The slice being registered.
     pub fn slice(&self) -> &Arc<S> {
         &self.slice
@@ -166,6 +207,7 @@ pub(crate) struct Registered {
     pub deps: Vec<Dependency>,
     pub allow: Vec<&'static str>,
     pub ignore: Vec<&'static str>,
+    pub sections: Vec<SectionDecl>,
     pub errors: Vec<LoadError>,
 }
 
@@ -184,6 +226,7 @@ impl<S: Slice> DynSlice for S {
             deps: Vec::new(),
             allow: Vec::new(),
             ignore: Vec::new(),
+            sections: Vec::new(),
             errors: Vec::new(),
         };
         self.register(&mut r);
@@ -192,6 +235,7 @@ impl<S: Slice> DynSlice for S {
             deps: r.deps,
             allow: r.allow,
             ignore: r.ignore,
+            sections: r.sections,
             errors: r.errors,
         }
     }

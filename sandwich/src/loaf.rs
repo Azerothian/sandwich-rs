@@ -13,6 +13,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use crate::chains::{
     panic_message, typed, AbortOnDrop, AnyHandler, BoxFuture, Chains, EventType, Handler, Snapshot,
 };
+use crate::config::{build_section, AnyValue, Edit, Env, FromEnv, SectionDecl};
 use crate::deps::{check_normalised, normalise, sort_by_dependency_info, Dependency, Normalised};
 use crate::error::{Error, LoadError};
 use crate::event::{events, Event, Key, Signal};
@@ -41,10 +42,16 @@ pub struct Jam {
     allow: Vec<&'static str>,
     restricted: Vec<&'static str>,
     contexts: Contexts,
+    env: Env,
+    overrides: Overrides,
 }
 
 /// App-provided values, one per type (sandwich's `loaf.jam`).
 type Contexts = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
+/// `Jam::configure` closures, per section type, in call order.
+type Overrides = HashMap<TypeId, Vec<Edit>>;
+/// Section values read so far, per type.
+type Sections = HashMap<TypeId, Arc<dyn Any + Send + Sync>>;
 
 fn push_unique(list: &mut Vec<&'static str>, name: &'static str) {
     if !list.contains(&name) {
@@ -61,7 +68,76 @@ impl Jam {
             allow: events::ALL.to_vec(),
             restricted: Vec::new(),
             contexts: HashMap::new(),
+            env: Env::process(),
+            overrides: HashMap::new(),
         }
+    }
+
+    /// Set the environment variable `name` for this jam's config sections
+    /// only. The process environment is not changed, so tests can run in
+    /// parallel with different values.
+    ///
+    /// ```
+    /// # use sandwich::Jam;
+    /// let jam = Jam::new("test").with_env("HTTP_PORT", "0");
+    /// ```
+    pub fn with_env(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.set(name, value);
+        self
+    }
+
+    /// [`Jam::with_env`] for several variables.
+    pub fn with_envs<K, V>(mut self, vars: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        for (k, v) in vars {
+            self.env.set(k, v);
+        }
+        self
+    }
+
+    /// Treat `name` as unset, even if the process environment has it.
+    pub fn without_env(mut self, name: impl Into<String>) -> Self {
+        self.env.remove(name);
+        self
+    }
+
+    /// Stop reading the process environment: config sections see only the
+    /// values set with [`Jam::with_env`]. Useful in tests, so a variable set
+    /// on the developer's machine can't change the result.
+    pub fn isolated_env(mut self) -> Self {
+        self.env.set_isolated(true);
+        self
+    }
+
+    /// Replace the whole environment source.
+    pub fn env(mut self, env: Env) -> Self {
+        self.env = env;
+        self
+    }
+
+    /// Change the config section `T` in code, after its defaults and the
+    /// environment have been applied: the app has the last word. Several
+    /// calls run in order.
+    ///
+    /// ```
+    /// # use sandwich::Jam;
+    /// # use sandwich::config::{Env, FromEnv, SectionError};
+    /// # struct Http { port: u16 }
+    /// # impl FromEnv for Http {
+    /// #     fn from_env(_: &Env) -> Result<Self, SectionError> { Ok(Http { port: 80 }) }
+    /// #     fn apply_env(&mut self, _: &Env) -> Result<(), SectionError> { Ok(()) }
+    /// # }
+    /// let jam = Jam::new("app").configure::<Http>(|h| h.port = 8443);
+    /// ```
+    pub fn configure<T: FromEnv>(mut self, f: impl Fn(&mut T) + Send + Sync + 'static) -> Self {
+        self.overrides
+            .entry(TypeId::of::<T>())
+            .or_default()
+            .push(crate::config::edit(f));
+        self
     }
 
     /// Provide an app-wide value that every slice can read with
@@ -187,6 +263,9 @@ struct State {
 struct Inner {
     name: String,
     contexts: Contexts,
+    env: Env,
+    overrides: Overrides,
+    sections: RwLock<Sections>,
     state: RwLock<State>,
 }
 
@@ -212,7 +291,7 @@ impl std::fmt::Debug for Loaf {
 type Pred<'a, T> = dyn FnMut(&T) -> bool + Send + 'a;
 
 impl Loaf {
-    fn empty(name: String, contexts: Contexts) -> Self {
+    fn empty(name: String, contexts: Contexts, env: Env, overrides: Overrides) -> Self {
         let mut state = State::default();
         for (name, ty) in [
             (events::LOAD.name(), event_type_of::<Signal>()),
@@ -234,6 +313,9 @@ impl Loaf {
             inner: Arc::new(Inner {
                 name,
                 contexts,
+                env,
+                overrides,
+                sections: RwLock::new(HashMap::new()),
                 state: RwLock::new(state),
             }),
             depth: 0,
@@ -269,6 +351,49 @@ impl Loaf {
     pub fn try_context<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         self.context::<T>()
             .ok_or(Error::ContextMissing(std::any::type_name::<T>()))
+    }
+
+    /// The config section `T`. A section a slice declared was read at load
+    /// and is returned from the cache; any other is read now from the jam's
+    /// environment (field defaults, then the environment, then
+    /// [`Jam::configure`]) and cached. A required variable that is unset, or
+    /// a value that doesn't parse, is an [`Error::Section`].
+    pub fn section<T: FromEnv>(&self) -> Result<Arc<T>, Error> {
+        let id = TypeId::of::<T>();
+        let cached = self
+            .inner
+            .sections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .cloned();
+        let any = match cached {
+            Some(any) => any,
+            None => {
+                let decl = SectionDecl::of::<T>();
+                let value = build_section(&decl, &[], self.overrides(id), &self.inner.env)
+                    .map_err(Error::Section)?;
+                let value: Arc<dyn Any + Send + Sync> = Arc::from(value);
+                self.inner
+                    .sections
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(id)
+                    .or_insert(value)
+                    .clone()
+            }
+        };
+        any.downcast::<T>()
+            .map_err(|_| Error::msg("section cache holds the wrong type"))
+    }
+
+    /// The environment the jam's config sections read.
+    pub fn env(&self) -> &Env {
+        &self.inner.env
+    }
+
+    fn overrides(&self, id: TypeId) -> &[Edit] {
+        self.inner.overrides.get(&id).map_or(&[], Vec::as_slice)
     }
 
     fn read(&self) -> RwLockReadGuard<'_, State> {
@@ -725,6 +850,7 @@ struct Toast {
     deps: Normalised,
     allow: Vec<&'static str>,
     ignore: Vec<&'static str>,
+    sections: Vec<SectionDecl>,
 }
 
 impl Toast {
@@ -743,8 +869,10 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
         mut allow,
         restricted,
         contexts,
+        env,
+        overrides,
     } = jam;
-    let loaf = Loaf::empty(name, contexts);
+    let loaf = Loaf::empty(name, contexts, env, overrides);
     let mut failures: Vec<SliceFailure> = Vec::new();
     let mut toasts: Vec<Toast> = Vec::new();
 
@@ -801,9 +929,11 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
             deps: Normalised::default(),
             allow: registered.allow,
             ignore: registered.ignore,
+            sections: registered.sections,
         });
     }
     loaf.write().types = types;
+    read_sections(&loaf, &mut toasts, &mut failures);
 
     // resolve typed dependencies, then normalise
     let by_type: Vec<(TypeId, String)> =
@@ -922,6 +1052,63 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
             failures,
         },
     ))
+}
+
+/// Read every declared config section once, in first-declared order, and
+/// cache it on the loaf. A section that can't be read fails every slice that
+/// declared it; the requirement cascade then fails their dependents.
+fn read_sections(loaf: &Loaf, toasts: &mut Vec<Toast>, failures: &mut Vec<SliceFailure>) {
+    let mut order: Vec<&SectionDecl> = Vec::new();
+    for t in toasts.iter() {
+        for d in &t.sections {
+            if !order.iter().any(|o| o.type_id == d.type_id) {
+                order.push(d);
+            }
+        }
+    }
+    let mut values: Sections = HashMap::new();
+    let mut errors = HashMap::new();
+    for decl in order {
+        let defaults: Vec<(String, Edit)> = toasts
+            .iter()
+            .flat_map(|t| {
+                t.sections
+                    .iter()
+                    .filter(|d| d.type_id == decl.type_id)
+                    .flat_map(|d| d.defaults.iter().map(|f| (t.name.clone(), f.clone())))
+            })
+            .collect();
+        match build_section(decl, &defaults, loaf.overrides(decl.type_id), loaf.env()) {
+            Ok(value) => {
+                let value: AnyValue = value;
+                values.insert(decl.type_id, Arc::from(value));
+            }
+            Err(e) => {
+                errors.insert(decl.type_id, e);
+            }
+        }
+    }
+    *loaf
+        .inner
+        .sections
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = values;
+    toasts.retain(|t| {
+        let failed = t.sections.iter().find_map(|d| errors.get(&d.type_id));
+        match failed {
+            Some(e) => {
+                failures.push(SliceFailure {
+                    slice: t.name.clone(),
+                    error: LoadError::Section {
+                        slice: t.name.clone(),
+                        error: e.clone(),
+                    },
+                });
+                false
+            }
+            None => true,
+        }
+    });
 }
 
 /// Drop slices whose requirements are missing until nothing more fails.
