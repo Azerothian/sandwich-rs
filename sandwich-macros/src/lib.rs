@@ -36,6 +36,8 @@
 //! - `allow(KEY, ..)` / `ignore(KEY, ..)` (repeatable): crumb rules.
 //! - `sections(Type, ..)` (repeatable): config sections the slice needs,
 //!   each `r.section::<Type>()`.
+//! - `degradable`: `r.degradable()`, so a failing `INITIALIZE` / `READY`
+//!   handler degrades the slice instead of failing `start()`.
 //!
 //! # Methods
 //!
@@ -178,6 +180,7 @@ struct Args {
     allow: Vec<Expr>,
     ignore: Vec<Expr>,
     sections: Vec<Type>,
+    degradable: bool,
 }
 
 fn list(meta: &ParseNestedMeta) -> syn::Result<Vec<Expr>> {
@@ -202,6 +205,8 @@ fn parse_args(tokens: TokenStream2) -> syn::Result<Args> {
             args.allow.extend(list(&meta)?);
         } else if meta.path.is_ident("ignore") {
             args.ignore.extend(list(&meta)?);
+        } else if meta.path.is_ident("degradable") {
+            args.degradable = true;
         } else if meta.path.is_ident("sections") {
             let content;
             syn::parenthesized!(content in meta.input);
@@ -210,7 +215,7 @@ fn parse_args(tokens: TokenStream2) -> syn::Result<Args> {
         } else {
             return Err(meta.error(
                 "unknown argument: expected `name = ..`, `depends(..)`, `allow(..)`, \
-                 `ignore(..)` or `sections(..)`",
+                 `ignore(..)`, `sections(..)` or `degradable`",
             ));
         }
         Ok(())
@@ -507,6 +512,7 @@ fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> 
     let allow = args.allow;
     let ignore = args.ignore;
     let sections = args.sections;
+    let degradable = args.degradable.then(|| quote! { r.degradable(); });
     let self_ty = &imp.self_ty;
     let (impl_generics, _, where_clause) = imp.generics.split_for_impl();
 
@@ -527,6 +533,7 @@ fn expand(args: TokenStream2, input: TokenStream2) -> syn::Result<TokenStream2> 
                 #( r.allow(#allow); )*
                 #( r.ignore(#ignore); )*
                 #( r.section::<#sections>(); )*
+                #degradable
                 #( #handlers )*
                 #( #extras )*
             }

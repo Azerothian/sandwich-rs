@@ -148,8 +148,17 @@ dual! {
         .await;
         assert_eq!(report.failures.len(), 1);
         assert!(loaf.check_names(Probe::Readiness).is_empty());
-        // no checks: ok by the report's rule, so a stricter caller checks
-        // for an empty list itself
+        // its check is gone, but the failure to load is reported instead
+        loaf.start().await.unwrap();
+        let r = loaf.readiness().await;
+        assert_eq!(names(&r), v(&["needs-db"]));
+        assert!(!r.is_ok());
+        assert_eq!(HealthHttp::readyz(&loaf).await.0, 503);
+    }
+
+    async fn no_checks_at_all_is_ok_by_the_report() {
+        // a stricter caller checks for an empty list itself
+        let (loaf, _) = load(Jam::new("t").slice(TestSlice::new("plain"))).await;
         loaf.start().await.unwrap();
         let r = loaf.readiness().await;
         assert!(r.is_ok() && r.checks.is_empty());

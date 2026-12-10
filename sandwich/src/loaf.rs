@@ -5,7 +5,7 @@
 //! loaded, so "configure after load" and "load twice" cannot be written.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -23,7 +23,8 @@ use crate::error::{Error, LoadError};
 use crate::event::{events, Event, Key, Signal};
 use crate::health::{check_fn, check_fn_sync, CheckEntry, CheckResult, HealthReport, Probe};
 use crate::lifecycle::{
-    first, CutShort, Deadline, Either, Phase, ShutdownFailure, ShutdownReport, Trigger,
+    first, CutShort, Deadline, Degraded, DegradedReason, Either, Phase, ShutdownFailure,
+    ShutdownReport, Trigger,
 };
 use crate::slice::{event_type_of, handler, Ctx, DynSlice, Slice};
 
@@ -319,8 +320,19 @@ struct LoadedSlice {
     any: Arc<dyn Any + Send + Sync>,
 }
 
+/// What a slice requires: names that must be up, and `oneOf` groups.
+#[derive(Default, Clone)]
+struct Requires {
+    names: Vec<String>,
+    one_of: Vec<Vec<String>>,
+}
+
 #[derive(Default)]
 struct State {
+    /// Per slice name: the slices it requires (for degraded starts).
+    requires: HashMap<String, Requires>,
+    /// Slices declared `degradable`.
+    degradable: HashSet<String>,
     loaded: Vec<LoadedSlice>,
     crumbs: BTreeMap<&'static str, Vec<String>>,
     sorted: Vec<String>,
@@ -343,6 +355,17 @@ struct Inner {
     abort: Arc<Trigger>,
     /// Readiness and liveness checks, in registration order.
     checks: RwLock<Vec<CheckEntry>>,
+    /// The `LoadReport`'s failures.
+    load_failures: RwLock<Vec<SliceFailure>>,
+    /// Slices `start()` went on without, and the slices whose `INITIALIZE`
+    /// handler it skipped (so `SHUTDOWN` skips them too).
+    degraded: RwLock<DegradedState>,
+}
+
+#[derive(Default)]
+struct DegradedState {
+    list: Vec<Degraded>,
+    skipped_init: HashSet<String>,
 }
 
 /// The loaded engine. Cheap to clone (an `Arc` inside), `Send + Sync`.
@@ -397,6 +420,8 @@ impl Loaf {
                 phase: AtomicU8::new(Phase::Loaded.to_u8()),
                 abort: Arc::new(Trigger::default()),
                 checks: RwLock::new(Vec::new()),
+                load_failures: RwLock::new(Vec::new()),
+                degraded: RwLock::new(DegradedState::default()),
             }),
             depth: 0,
         }
@@ -576,20 +601,168 @@ impl Loaf {
 
     /// Emit `INITIALIZE`. On error, emit `UNCAUGHT_ERROR` with the error and
     /// return it (or the `UNCAUGHT_ERROR` handler's own error).
+    ///
+    /// A handler that returns [`Error::degraded`], or fails in a
+    /// [degradable](crate::Registrar::degradable) slice, doesn't fail it:
+    /// the slice is recorded as degraded ([`Loaf::degraded`]), the slices
+    /// that require it are skipped and recorded too, and the rest run.
     pub async fn initialize(&self) -> Result<(), Error> {
         self.set_phase(Phase::Starting);
         self.inner.abort.reset();
-        let r = self.emit(events::INITIALIZE, ()).await;
+        *self.degraded_state() = DegradedState::default();
+        let r = self.run_start_event(events::INITIALIZE).await;
         self.route_uncaught(r).await
     }
 
-    /// Emit `READY`. Errors are handled like [`Loaf::initialize`]. On
-    /// success the loaf is [`Phase::Running`].
+    /// Emit `READY`. Errors are handled like [`Loaf::initialize`], and so
+    /// are degraded slices; a slice already degraded doesn't get `READY`.
+    /// On success the loaf is [`Phase::Running`].
     pub async fn ready(&self) -> Result<(), Error> {
-        let r = self.emit(events::READY, ()).await;
+        let r = self.run_start_event(events::READY).await;
         self.route_uncaught(r).await?;
         self.set_phase(Phase::Running);
         Ok(())
+    }
+
+    /// `emit(sig)`, but degraded slices are recorded and skipped instead of
+    /// stopping the chain.
+    async fn run_start_event(&self, sig: Signal) -> Result<(), Error> {
+        let event = sig.name();
+        let Some(handlers) = self.snapshot::<(), ()>(event)? else {
+            self.propagate_degraded(event);
+            return Ok(());
+        };
+        let degradable = self.read().degradable.clone();
+        let args = Arc::new(());
+        for h in handlers.iter() {
+            let label = h.slice.to_string();
+            if self.is_degraded(&label) {
+                continue;
+            }
+            if let Some(dep) = self.degraded_requirement(&label) {
+                let mut d = self.degraded_state();
+                if event == events::INITIALIZE.name() {
+                    d.skipped_init.insert(label.clone());
+                }
+                d.list.push(Degraded {
+                    slice: label,
+                    event,
+                    reason: DegradedReason::Dependency(dep),
+                });
+                continue;
+            }
+            match self.run_handler(event, h.clone(), (), args.clone()).await {
+                Ok(()) => {}
+                Err(e) if matches!(e, Error::Degraded(_)) || degradable.contains(&label) => {
+                    self.degraded_state().list.push(Degraded {
+                        slice: label,
+                        event,
+                        reason: DegradedReason::Failed(e),
+                    });
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        self.propagate_degraded(event);
+        Ok(())
+    }
+
+    fn degraded_state(&self) -> std::sync::RwLockWriteGuard<'_, DegradedState> {
+        self.inner
+            .degraded
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The first slice `name` requires that is degraded, if any (a `oneOf`
+    /// group counts when none of its loaded members is up).
+    fn degraded_requirement(&self, name: &str) -> Option<String> {
+        let requires = self.read().requires.get(name).cloned()?;
+        let degraded = self.degraded_names();
+        if let Some(d) = requires.names.iter().find(|n| degraded.contains(*n)) {
+            return Some(d.clone());
+        }
+        let loaded: Vec<String> = self.read().loaded.iter().map(|l| l.name.clone()).collect();
+        requires.one_of.iter().find_map(|group| {
+            let up = group
+                .iter()
+                .any(|o| loaded.contains(o) && !degraded.contains(o));
+            if up {
+                None
+            } else {
+                group.iter().find(|o| degraded.contains(*o)).cloned()
+            }
+        })
+    }
+
+    /// Mark every loaded slice that requires a degraded one (directly or
+    /// not) as degraded too, including slices with no handler for `event`.
+    fn propagate_degraded(&self, event: &'static str) {
+        loop {
+            let names: Vec<String> = self.read().loaded.iter().map(|l| l.name.clone()).collect();
+            let next = names.into_iter().find_map(|n| {
+                if self.is_degraded(&n) {
+                    return None;
+                }
+                self.degraded_requirement(&n).map(|d| (n, d))
+            });
+            match next {
+                Some((slice, dep)) => self.degraded_state().list.push(Degraded {
+                    slice,
+                    event,
+                    reason: DegradedReason::Dependency(dep),
+                }),
+                None => break,
+            }
+        }
+    }
+
+    fn degraded_names(&self) -> HashSet<String> {
+        self.inner
+            .degraded
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list
+            .iter()
+            .map(|d| d.slice.clone())
+            .collect()
+    }
+
+    /// The slices the last `start()` went on without, in the order they
+    /// were degraded: those whose handler reported [`Error::degraded`] or
+    /// that are [degradable](crate::Registrar::degradable) and failed, and
+    /// those that require one of them (their handlers were skipped).
+    /// Cleared by the next `initialize()`. [`Loaf::readiness`] reports each
+    /// as a failed check.
+    pub fn degraded(&self) -> Vec<Degraded> {
+        self.inner
+            .degraded
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list
+            .clone()
+    }
+
+    /// Whether the slice called `name` is degraded (see [`Loaf::degraded`]).
+    pub fn is_degraded(&self, name: &str) -> bool {
+        self.inner
+            .degraded
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .list
+            .iter()
+            .any(|d| d.slice == name)
+    }
+
+    /// The slices that failed to load (the `LoadReport`'s `failures`), kept
+    /// on the loaf so a health endpoint can report them.
+    /// [`Loaf::readiness`] reports each as a failed check.
+    pub fn load_failures(&self) -> Vec<SliceFailure> {
+        self.inner
+            .load_failures
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Emit `SHUTDOWN`, in **reverse** dependency order: a slice shuts down
@@ -598,9 +771,37 @@ impl Loaf {
     /// that runs every handler and reports each one.
     pub async fn shutdown(&self) -> Result<(), Error> {
         self.set_phase(Phase::Stopping);
-        let r = self.emit(events::SHUTDOWN, ()).await;
+        let skipped = self.skipped_init();
+        let r = if skipped.is_empty() {
+            self.emit(events::SHUTDOWN, ()).await
+        } else {
+            self.shutdown_skipping(&skipped).await
+        };
         self.set_phase(Phase::Stopped);
         r
+    }
+
+    /// Slices whose `INITIALIZE` handler a degraded start skipped: they
+    /// never started, so their `SHUTDOWN` handler doesn't run either.
+    fn skipped_init(&self) -> HashSet<String> {
+        self.inner
+            .degraded
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .skipped_init
+            .clone()
+    }
+
+    async fn shutdown_skipping(&self, skipped: &HashSet<String>) -> Result<(), Error> {
+        let event = events::SHUTDOWN.name();
+        let Some(handlers) = self.snapshot::<(), ()>(event)? else {
+            return Ok(());
+        };
+        let args = Arc::new(());
+        for h in handlers.iter().filter(|h| !skipped.contains(&*h.slice)) {
+            self.run_handler(event, h.clone(), (), args.clone()).await?;
+        }
+        Ok(())
     }
 
     /// Run `SHUTDOWN` (in reverse dependency order, one handler at a time,
@@ -677,7 +878,14 @@ impl Loaf {
         let mut stop = std::pin::pin!(stop);
         let mut report = ShutdownReport::default();
         let args = Arc::new(());
-        let handlers = handlers.as_deref().unwrap_or_default();
+        let skipped = self.skipped_init();
+        let handlers: Vec<_> = handlers
+            .as_deref()
+            .unwrap_or_default()
+            .iter()
+            .filter(|h| !skipped.contains(&*h.slice))
+            .cloned()
+            .collect();
         for (i, h) in handlers.iter().enumerate() {
             let label = h.slice.to_string();
             let run = async {
@@ -848,6 +1056,24 @@ impl Loaf {
                 slice: c.slice,
                 result,
             });
+        }
+        if probe == Probe::Readiness {
+            let mut built_in: Vec<CheckResult> = self
+                .load_failures()
+                .into_iter()
+                .map(|f| CheckResult {
+                    name: f.slice.clone(),
+                    slice: Some(f.slice),
+                    result: Err(format!("did not load: {}", f.error)),
+                })
+                .collect();
+            built_in.extend(self.degraded().into_iter().map(|d| CheckResult {
+                name: d.slice.clone(),
+                slice: Some(d.slice),
+                result: Err(format!("degraded: {}", d.reason)),
+            }));
+            built_in.append(&mut checks);
+            checks = built_in;
         }
         HealthReport {
             probe,
@@ -1267,6 +1493,7 @@ struct Toast {
     ignore: Vec<&'static str>,
     sections: Vec<SectionDecl>,
     checks: Vec<CheckEntry>,
+    degradable: bool,
 }
 
 impl Toast {
@@ -1347,6 +1574,7 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
             ignore: registered.ignore,
             sections: registered.sections,
             checks: registered.checks,
+            degradable: registered.degradable,
         });
     }
     loaf.write().types = types;
@@ -1468,8 +1696,33 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
         checks.append(&mut held);
         *held = checks;
     }
+    let mut requires: HashMap<String, Requires> = HashMap::new();
+    for t in &toasts {
+        for i in &t.deps.infos {
+            let owner = i.module_name.clone().unwrap_or_else(|| t.name.clone());
+            let r = requires.entry(owner).or_default();
+            r.names.extend(i.required.before.iter().cloned());
+            r.names.extend(i.required.after.iter().cloned());
+        }
+        requires
+            .entry(t.name.clone())
+            .or_default()
+            .one_of
+            .extend(t.deps.one_of.iter().cloned());
+    }
+    *loaf
+        .inner
+        .load_failures
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = failures.clone();
     {
         let mut state = loaf.write();
+        state.requires = requires;
+        state.degradable = toasts
+            .iter()
+            .filter(|t| t.degradable)
+            .map(|t| t.name.clone())
+            .collect();
         state.loaded.retain(|l| names.contains(&l.name));
         state.sorted = sorted;
         state.crumbs = crumbs;

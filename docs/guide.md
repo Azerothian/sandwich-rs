@@ -401,7 +401,39 @@ installs a signal handler itself.
 `Stopping` or `Stopped`. A health endpoint can use it to fail liveness once
 the app is stopping.
 
-### 6.2 Health checks
+### 6.2 Starting without a part: degraded slices
+
+By default the first failing `INITIALIZE` or `READY` handler stops
+`start()`. A server often wants the opposite for some parts: with its
+settings missing or a service down, keep the health endpoint up and say
+why on `/readyz`, instead of exiting and crash-looping. Opt in per slice:
+
+```rust
+#[slice(name = "worker", degradable)]      // any start failure degrades it
+impl Worker { /* ... */ }
+
+// or, from any INITIALIZE / READY handler, for one kind of failure:
+let Ok(config) = PoolConfig::from_env() else {
+    return Err(Error::degraded("MANAGEWARE_POOL is not set"));
+};
+```
+
+`start()` then records the slice as degraded and carries on. Slices that
+require it are skipped (and recorded as degraded too); they also skip
+`SHUTDOWN`, since they never started. Everything else starts normally:
+
+```rust
+loaf.start().await?;                       // Ok
+for d in loaf.degraded() {
+    eprintln!("{} is degraded: {}", d.slice, d.reason);
+}
+```
+
+The health checks below report each degraded slice, and each slice that
+failed to load (`loaf.load_failures()`), as a failed readiness check, so
+`/readyz` answers 503 with the reason without any extra code.
+
+### 6.3 Health checks
 
 Each slice says what it needs to be ready, and one place asks them all.
 Declare checks in `register` (with `#[slice]`, from a `#[register]`

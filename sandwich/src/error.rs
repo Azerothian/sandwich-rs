@@ -51,6 +51,11 @@ pub enum Error {
     Load(Arc<LoadError>),
     /// A config section could not be read (see `Loaf::section`).
     Section(SectionError),
+    /// An `INITIALIZE` or `READY` handler reports that its slice can't work
+    /// but the app should start anyway (see `Error::degraded`). `start()`
+    /// records it on the loaf and carries on; anywhere else it is an
+    /// ordinary error.
+    Degraded(String),
     /// An error raised by slice code that is not attributed to an event yet.
     /// The engine turns it into [`Error::Handler`] when it leaves a handler.
     Custom(Source),
@@ -124,6 +129,19 @@ impl Error {
     /// An error with only a message.
     pub fn msg(message: impl Into<String>) -> Self {
         Error::Custom(Arc::new(Message(message.into())))
+    }
+
+    /// Report from an `INITIALIZE` or `READY` handler that this slice is
+    /// degraded: `start()` records `reason`, skips the slices that require
+    /// this one, and still succeeds. See `Loaf::degraded`.
+    ///
+    /// ```ignore
+    /// let Ok(config) = PoolConfig::from_env() else {
+    ///     return Err(Error::degraded("MANAGEWARE_POOL is not set"));
+    /// };
+    /// ```
+    pub fn degraded(reason: impl Into<String>) -> Self {
+        Error::Degraded(reason.into())
     }
 
     /// A slice lookup came back empty.
@@ -205,6 +223,7 @@ impl fmt::Display for Error {
             }
             Error::Load(e) => write!(f, "{e}"),
             Error::Section(e) => write!(f, "{e}"),
+            Error::Degraded(reason) => f.write_str(reason),
             Error::Custom(source) => write!(f, "{source}"),
         }
     }

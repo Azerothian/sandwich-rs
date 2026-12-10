@@ -42,6 +42,12 @@ cargo run -p sw-notes --example notes
   `enable_time` must not panic). sandwich never installs a signal
   handler; the app calls `abort_shutdown` from its own. Keep the tests in
   `sandwich/tests/shutdown.rs` that pin these.
+- Degraded starts are opt-in (`r.degradable()` / `Error::degraded`):
+  without them `start()` fails on the first error exactly as before.
+  Slices that require a degraded slice are skipped and recorded, and skip
+  `SHUTDOWN`. Readiness reports degraded slices and load failures. Keep
+  the tests in `sandwich/tests/degraded.rs` and `sandwich/tests/health.rs`
+  that pin these.
 - `#[slice]` must expand to exactly what a hand-written `impl Slice` would
   do: no hidden runtime behaviour. Its compile errors are pinned by
   trybuild in `sandwich-macros/tests/ui`; after changing a message, run
