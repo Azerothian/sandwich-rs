@@ -1041,6 +1041,13 @@ warning.
   poisoned lock is recovered, never unwrapped.
 - A single `Loaf` can be cloned freely and used from many tasks at once. A
   stress test runs 200 concurrent `execute` calls.
+- **Isolation.** The engine has no process-global state: slices,
+  contexts, config sections, the environment, chains, locks and the
+  lifecycle all belong to one `Loaf`. Several loafs built from the same
+  slice types run side by side in one process (for example one per stack in
+  an in-process integration test) and never see each other's state, events
+  or shutdown. Keep a slice's state in the slice (or in a context), not in
+  a `static`, and this holds for it too.
 - The `sandwich` crate depends only on **tokio** (`rt`). The optional
   `macros` feature adds the `sandwich-macros` proc-macro crate (`syn`,
   `quote`, `proc-macro2`, compile time only). The optional `testing`
@@ -1302,6 +1309,7 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every parameter shape, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |
 | `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4, including the compiler's key/handler mismatch messages; bad `#[derive(Section)]` and `#[sandwich::test]` arguments, and a field type without `EnvValue` |
 | `sandwich/examples/settings.rs` | Its own tests (`cargo test --example settings`): the example's config through `#[sandwich::test]` |
+| `sandwich/tests/isolation.rs` | §9 isolation: two loafs of the same slice types started concurrently keep their own slice instances, contexts, sections, environment, events, runtime handlers, locks and shutdown; 8 stacks in parallel |
 | `sandwich/tests/stability.rs` | Auto traits and `Send` futures, cancellation (dropped `execute` and `all` futures clean up), concurrent `push` / `lock` / `clear` / `execute` without deadlock, a 2,000-handler chain, nesting just under `MAX_DEPTH`, nested error attribution, early stop in `condition`, `emit_all` error order, panics in `LOAD` and in handlers, repeated lifecycles |
 | `slices/sw-notes/tests/notes.rs` | §11.3–11.4: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
 
