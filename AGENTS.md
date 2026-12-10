@@ -35,6 +35,13 @@ cargo run -p sw-notes --example notes
 - Spawned handler tasks are wrapped in `AbortOnDrop`, so dropping a call
   cancels its handlers. Outside a runtime, return `NoRuntime`; never
   panic.
+- `shutdown_with_timeout` / `shutdown_until` run every `SHUTDOWN` handler
+  in reverse dependency order, record failures instead of stopping, and
+  abort the running handler when cut short. The deadline timer uses
+  tokio's blocking pool, never `tokio::time` (a runtime without
+  `enable_time` must not panic). sandwich never installs a signal
+  handler; the app calls `abort_shutdown` from its own. Keep the tests in
+  `sandwich/tests/shutdown.rs` that pin these.
 - `#[slice]` must expand to exactly what a hand-written `impl Slice` would
   do: no hidden runtime behaviour. Its compile errors are pinned by
   trybuild in `sandwich-macros/tests/ui`; after changing a message, run

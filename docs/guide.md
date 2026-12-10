@@ -363,6 +363,44 @@ slice can flush to the database before the connection closes.
 `start()` can be called again after `shutdown()`; the handlers simply run
 again.
 
+### 6.1 Stopping a server: deadlines and a second signal
+
+A server has a grace period to stop in (Kubernetes sends `SIGTERM`, then
+`SIGKILL` 30 s later). `shutdown_with_timeout` runs `SHUTDOWN` in the same
+order, but every handler runs even if one fails, and when the time is up the
+handler still running is aborted and the rest are skipped. The report says
+which slices did not stop:
+
+```rust
+use std::time::Duration;
+
+// listen for signals before load() (in a container, PID 1 drops a signal
+// it has no handler for), then:
+let (loaf, _) = jam.load().await?;
+loaf.start().await?;
+sigterm.recv().await;
+
+// a second signal stops the shutdown at once
+let l = loaf.clone();
+tokio::spawn(async move {
+    sigterm.recv().await;
+    l.abort_shutdown();
+});
+
+let report = loaf.shutdown_with_timeout(Duration::from_secs(25)).await?;
+if !report.is_clean() {
+    eprintln!("not stopped: {:?}; failed: {:?}", report.unfinished, report.failed);
+}
+```
+
+`shutdown_until(future)` cuts the shutdown short when your own future
+finishes instead (a `select!` of a timer and a signal, say). sandwich never
+installs a signal handler itself.
+
+`loaf.phase()` says where the app is: `Loaded`, `Starting`, `Running`,
+`Stopping` or `Stopped`. A health endpoint can use it to fail liveness once
+the app is stopping.
+
 ---
 
 ## 7. Dependencies and ordering
