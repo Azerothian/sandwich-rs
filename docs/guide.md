@@ -996,6 +996,12 @@ fn configure() -> Jam {
 }
 ```
 
+**Several apps in one test.** Each `Loaf` is self-contained: two loafs
+built from the same slices (two stacks of a multi-service test, say) can run
+at once in one process without seeing each other's state, events or
+shutdown. Keep slice state in the slice, never in a `static` or
+`OnceLock`, so this holds for your slices too.
+
 Other useful checks:
 
 - `report.failures` / `report.failure("name")` for dependency wiring, when
