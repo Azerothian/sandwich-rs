@@ -8,7 +8,9 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::time::Duration;
 
 use crate::chains::{
     panic_message, typed, AbortOnDrop, AnyHandler, BoxFuture, Chains, EventType, Handler, Snapshot,
@@ -19,6 +21,9 @@ use crate::config::{
 use crate::deps::{check_normalised, normalise, sort_by_dependency_info, Dependency, Normalised};
 use crate::error::{Error, LoadError};
 use crate::event::{events, Event, Key, Signal};
+use crate::lifecycle::{
+    first, CutShort, Deadline, Either, Phase, ShutdownFailure, ShutdownReport, Trigger,
+};
 use crate::slice::{event_type_of, handler, Ctx, DynSlice, Slice};
 
 /// Maximum nesting of re-entrant `execute` / `condition` / `all` / `emit`.
@@ -331,6 +336,10 @@ struct Inner {
     /// Every section declared or read, in that order.
     registry: RwLock<Vec<SectionReport>>,
     state: RwLock<State>,
+    /// The [`Phase`], as `Phase::to_u8`.
+    phase: AtomicU8,
+    /// Fired by `abort_shutdown`; reset by `initialize`.
+    abort: Arc<Trigger>,
 }
 
 /// The loaded engine. Cheap to clone (an `Arc` inside), `Send + Sync`.
@@ -382,6 +391,8 @@ impl Loaf {
                 sections: RwLock::new(HashMap::new()),
                 registry: RwLock::new(Vec::new()),
                 state: RwLock::new(state),
+                phase: AtomicU8::new(Phase::Loaded.to_u8()),
+                abort: Arc::new(Trigger::default()),
             }),
             depth: 0,
         }
@@ -544,6 +555,15 @@ impl Loaf {
 
     // ----- lifecycle ---------------------------------------------------------
 
+    /// Where the loaf is in its lifecycle. See [`Phase`].
+    pub fn phase(&self) -> Phase {
+        Phase::from_u8(self.inner.phase.load(Ordering::SeqCst))
+    }
+
+    fn set_phase(&self, phase: Phase) {
+        self.inner.phase.store(phase.to_u8(), Ordering::SeqCst);
+    }
+
     /// `initialize()` then `ready()`.
     pub async fn start(&self) -> Result<(), Error> {
         self.initialize().await?;
@@ -553,20 +573,130 @@ impl Loaf {
     /// Emit `INITIALIZE`. On error, emit `UNCAUGHT_ERROR` with the error and
     /// return it (or the `UNCAUGHT_ERROR` handler's own error).
     pub async fn initialize(&self) -> Result<(), Error> {
+        self.set_phase(Phase::Starting);
+        self.inner.abort.reset();
         let r = self.emit(events::INITIALIZE, ()).await;
         self.route_uncaught(r).await
     }
 
-    /// Emit `READY`. Errors are handled like [`Loaf::initialize`].
+    /// Emit `READY`. Errors are handled like [`Loaf::initialize`]. On
+    /// success the loaf is [`Phase::Running`].
     pub async fn ready(&self) -> Result<(), Error> {
         let r = self.emit(events::READY, ()).await;
-        self.route_uncaught(r).await
+        self.route_uncaught(r).await?;
+        self.set_phase(Phase::Running);
+        Ok(())
     }
 
     /// Emit `SHUTDOWN`, in **reverse** dependency order: a slice shuts down
-    /// before the slices it depends on.
+    /// before the slices it depends on. The first error stops the chain.
+    /// See [`Loaf::shutdown_with_timeout`] for a shutdown with a deadline
+    /// that runs every handler and reports each one.
     pub async fn shutdown(&self) -> Result<(), Error> {
-        self.emit(events::SHUTDOWN, ()).await
+        self.set_phase(Phase::Stopping);
+        let r = self.emit(events::SHUTDOWN, ()).await;
+        self.set_phase(Phase::Stopped);
+        r
+    }
+
+    /// Run `SHUTDOWN` (in reverse dependency order, one handler at a time,
+    /// as [`Loaf::shutdown`]) but give up after `grace`: the handler still
+    /// running then is aborted, and the rest are not started. A failing
+    /// handler doesn't stop the others. The [`ShutdownReport`] says which
+    /// handlers stopped, failed, or didn't finish.
+    ///
+    /// [`Loaf::abort_shutdown`] (for example on a second SIGTERM) cuts it
+    /// short at once. The timer doesn't need tokio's time driver.
+    ///
+    /// ```ignore
+    /// let report = loaf.shutdown_with_timeout(Duration::from_secs(25)).await?;
+    /// if !report.is_clean() {
+    ///     eprintln!("did not stop: {:?}, failed: {:?}", report.unfinished, report.failed);
+    /// }
+    /// ```
+    ///
+    /// Returns `Err` only outside a tokio runtime.
+    pub async fn shutdown_with_timeout(&self, grace: Duration) -> Result<ShutdownReport, Error> {
+        let deadline = Deadline::after(grace)?;
+        self.shutdown_cut_by(deadline, CutShort::Deadline(grace))
+            .await
+    }
+
+    /// [`Loaf::shutdown_with_timeout`], cut short when `stop` finishes
+    /// instead of after a fixed time: for example a timeout or a second
+    /// signal, whichever comes first.
+    ///
+    /// ```ignore
+    /// let report = loaf
+    ///     .shutdown_until(async move {
+    ///         tokio::select! {
+    ///             _ = tokio::time::sleep(Duration::from_secs(25)) => {}
+    ///             _ = signals.next() => {}
+    ///         }
+    ///     })
+    ///     .await?;
+    /// ```
+    pub async fn shutdown_until<F>(&self, stop: F) -> Result<ShutdownReport, Error>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        self.shutdown_cut_by(stop, CutShort::Stopped).await
+    }
+
+    /// Cut a running [`Loaf::shutdown_with_timeout`] /
+    /// [`Loaf::shutdown_until`] short now: the handler running is aborted
+    /// and the rest are not started. Call it from another task (a second
+    /// SIGTERM). If no such shutdown is running, the next one stops at
+    /// once; the next `initialize()` clears it. Plain [`Loaf::shutdown`]
+    /// is not affected.
+    pub fn abort_shutdown(&self) {
+        self.inner.abort.fire();
+    }
+
+    async fn shutdown_cut_by<F>(&self, stop: F, why: CutShort) -> Result<ShutdownReport, Error>
+    where
+        F: Future<Output = ()> + Send,
+    {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Err(Error::NoRuntime);
+        }
+        let event = events::SHUTDOWN.name();
+        let handlers = self.snapshot::<(), ()>(event)?;
+        self.set_phase(Phase::Stopping);
+        let abort = self.inner.abort.fired();
+        let stop = async move {
+            match first(abort, stop).await {
+                Either::Left(()) => CutShort::Aborted,
+                Either::Right(()) => why,
+            }
+        };
+        let mut stop = std::pin::pin!(stop);
+        let mut report = ShutdownReport::default();
+        let args = Arc::new(());
+        let handlers = handlers.as_deref().unwrap_or_default();
+        for (i, h) in handlers.iter().enumerate() {
+            let label = h.slice.to_string();
+            let run = async {
+                let task = self.spawn_handler(event, h, (), args.clone())?;
+                self.finish_handler(event, h, task).await
+            };
+            // the stop future goes first, so a fired abort or a passed
+            // deadline wins over starting the next handler
+            match first(stop.as_mut(), run).await {
+                Either::Right(Ok(())) => report.stopped.push(label),
+                Either::Right(Err(error)) => report.failed.push(ShutdownFailure {
+                    slice: label,
+                    error,
+                }),
+                Either::Left(why) => {
+                    report.unfinished = handlers[i..].iter().map(|h| h.slice.to_string()).collect();
+                    report.cut_short = Some(why);
+                    break;
+                }
+            }
+        }
+        self.set_phase(Phase::Stopped);
+        Ok(report)
     }
 
     async fn route_uncaught(&self, r: Result<(), Error>) -> Result<(), Error> {

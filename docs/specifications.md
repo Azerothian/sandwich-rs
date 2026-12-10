@@ -635,7 +635,56 @@ not shut down automatically. The caller still holds the `Loaf`, so it can call
 down before the slices it depends on, so it can still use them. `shutdown()`
 returns the chain's result and does not route errors to `UNCAUGHT_ERROR`.
 
-### 4.4 Failure routing summary
+**With a deadline.** `shutdown_with_timeout(grace)` runs the same chain in
+the same order, one handler at a time, with two differences:
+
+- A failing or panicking handler is recorded and the **next one still
+  runs**.
+- When `grace` has passed, the handler still running is **aborted** (its
+  task is cancelled) and the rest are not started.
+
+It returns `Ok(ShutdownReport)`, or `Err(Error::NoRuntime)` outside a
+runtime:
+
+```rust
+pub struct ShutdownReport {
+    pub stopped: Vec<String>,              // finished without error, in run order
+    pub failed: Vec<ShutdownFailure>,      // { slice, error }: returned Err or panicked
+    pub unfinished: Vec<String>,           // the aborted one first, then those never started
+    pub cut_short: Option<CutShort>,       // Deadline(grace) | Stopped | Aborted
+}
+impl ShutdownReport { pub fn is_clean(&self) -> bool; }  // no failures, nothing unfinished
+```
+
+Entries are slice names, or a free-standing handler's label. The deadline
+timer runs on tokio's blocking pool, not tokio's time driver, so it works on
+a runtime built without `enable_time`.
+
+`shutdown_until(stop)` is the same, cut short when the `stop` future
+finishes (`CutShort::Stopped`): pass a timeout raced with a second signal,
+for example. `abort_shutdown()` cuts a running `shutdown_with_timeout` /
+`shutdown_until` short at once (`CutShort::Aborted`), from any task. If none
+is running, the next one stops before its first handler; the next
+`initialize()` clears the abort. Plain `shutdown()` ignores it. The engine
+never listens for signals itself: the app installs its signal handler
+before `load()` and calls these from it.
+
+### 4.4 Lifecycle phase
+
+`loaf.phase()` returns where the loaf is:
+
+| `Phase` | Set when |
+| --- | --- |
+| `Loaded` | `load()` returned |
+| `Starting` | `initialize()` begins; stays if `initialize()` or `ready()` fails |
+| `Running` | `ready()` succeeded |
+| `Stopping` | any shutdown begins |
+| `Stopped` | any shutdown finished, cleanly or not |
+
+`Phase::is_stopping()` is true for `Stopping` and `Stopped`. Calling
+`start()` again after a shutdown moves the loaf back to `Starting`.
+
+### 4.5 Failure routing summary
 
 | Situation | Result |
 | --- | --- |
@@ -649,11 +698,13 @@ returns the chain's result and does not route errors to `UNCAUGHT_ERROR`.
 | Dependency cycle | `load()` returns `Err(LoadError::Cycle)`. |
 | `initialize` or `ready` handler fails | `UNCAUGHT_ERROR` runs, then `Err` is returned. |
 | Error from a handler in a user `execute` or `emit` | `Err(Error::Handler { event, slice, source })`. It is not routed anywhere. |
+| A `SHUTDOWN` handler fails or panics under `shutdown_with_timeout` / `shutdown_until` | Recorded in `ShutdownReport::failed`; the next handler runs. |
+| The deadline passes, `stop` finishes, or `abort_shutdown()` is called | The running `SHUTDOWN` handler is aborted; it and the rest are in `ShutdownReport::unfinished`. |
 | A handler panics (in any chain) | `UNHANDLED_REJECTION` runs, then `Err(Error::HandlerPanicked)` is returned. |
 
 `load()` never panics because of one bad slice.
 
-### 4.5 Test harness (`testing` feature)
+### 4.6 Test harness (`testing` feature)
 
 `sandwich::testing` gives each test a fresh app built from the app's own
 `fn configure() -> Jam`:
@@ -1051,7 +1102,7 @@ warning.
 - The `sandwich` crate depends only on **tokio** (`rt`). The optional
   `macros` feature adds the `sandwich-macros` proc-macro crate (`syn`,
   `quote`, `proc-macro2`, compile time only). The optional `testing`
-  feature (§4.5) adds no dependencies. The optional `dotenv` feature (§3.6)
+  feature (§4.6) adds no dependencies. The optional `dotenv` feature (§3.6)
   adds `dotenvy` for `.env` parsing.
 
 ---
@@ -1074,9 +1125,9 @@ pub use config::{Env, FromEnv, Secret, Section, SectionError};             // §
 #[cfg(feature = "macros")]
 pub use sandwich_macros::{slice, Section};  // §3.4, §3.6 (the derive)
 #[cfg(feature = "testing")]
-pub mod testing;  // §4.5: run, load, start_fails, load_fails, describe_failures
+pub mod testing;  // §4.6: run, load, start_fails, load_fails, describe_failures
 #[cfg(all(feature = "macros", feature = "testing"))]
-pub use sandwich_macros::test;  // §4.5
+pub use sandwich_macros::test;  // §4.6
 
 impl Jam {
     fn new(name) -> Self;                         fn name(&self) -> &str;
@@ -1095,7 +1146,7 @@ impl Jam {
     #[cfg(feature = "dotenv")]
     fn dotenv_optional(self, path) -> Result<Self, DotEnvError>;
     #[cfg(all(feature = "testing", feature = "dotenv"))]
-    fn for_testing(dir) -> Result<Self, DotEnvError>;   // §4.5
+    fn for_testing(dir) -> Result<Self, DotEnvError>;   // §4.6
     async fn load(self) -> Result<(Loaf, LoadReport), LoadError>;
 }
 
@@ -1106,6 +1157,10 @@ impl Loaf {
     async fn initialize(&self) -> Result<(), Error>;
     async fn ready(&self) -> Result<(), Error>;
     async fn shutdown(&self) -> Result<(), Error>;
+    async fn shutdown_with_timeout(&self, Duration) -> Result<ShutdownReport, Error>;   // §4.3
+    async fn shutdown_until(&self, impl Future<Output = ()> + Send) -> Result<ShutdownReport, Error>;
+    fn abort_shutdown(&self);
+    fn phase(&self) -> Phase;                                                         // §4.4
     // events (waterfall)
     async fn execute<T, A>(&self, Event<T, A>, T, A) -> Result<T, Error>;
     async fn condition<T, A, P>(&self, Event<T, A>, P, T, A) -> Result<T, Error>;
@@ -1293,7 +1348,7 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/graph.rs` | `topo-graph.test.ts` |
 | `sandwich/tests/kitchen.rs` | `kitchen.test.ts`: requirements, sorting, normalisation |
 | `sandwich/tests/chains.rs` | `chains.test.ts` and `waterfall.test.ts`; `ignoreReturn` cases become signal cases |
-| `sandwich/tests/loaf.rs` | `loaf.test.ts`, the failure policy in §4.4, typed dependencies, reverse shutdown |
+| `sandwich/tests/loaf.rs` | `loaf.test.ts`, the failure policy in §4.5, typed dependencies, reverse shutdown |
 | `sandwich/tests/async_semantics.rs` | Concurrency in `all` and `emit_all`, strict ordering in `execute`, re-entrancy, the recursion limit, panic routing (including a panic while building the future), type mismatches, parallel handlers on two threads, cancellation aborting spawned handlers, failing cleanly outside a runtime, changing chains from inside handlers, a stress test |
 | `sandwich/tests/complex_example.rs` | The complex example, line by line, both in-process and from the compiled example binary |
 | `sandwich/tests/app_example.rs` | The `app` example's output, line by line (§11.2) |
@@ -1303,13 +1358,14 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/tests/config.rs` | Config sections (§3.6): field defaults, parsing (`Duration`, `bool`, lists, `Option`), empty values, the precedence order (field default, slice defaults in input order, env, `Jam::configure`), caching, a missing or bad value failing every declaring slice and cascading, slices that don't declare it unaffected, lazy reads and their errors, panicking defaults, a panicking `from_env` / `parse_env` (value not shown) / `default` expression as load failures, slices dropped for a missing dependency adding no defaults, the `Section<T>` parameter, env isolation between 16 parallel jams, secrets hidden from `Debug` and errors |
 | `sandwich/tests/config_report.rs` | §3.6 round 2: aliases (canonical wins within a layer, layer order wins across layers including a process alias over a `.env` canonical name, order, apply over slice defaults, errors naming the alias used), `Display` before `Debug` in values, secret defaults shown as `***`, a lazy read keeping the load-time report, derived `FieldInfo`s (aliases unprefixed, defaults as text, required, secret, separator, kind, doc), hand-written defaults, `check` reporting every bad field without secrets, `Env` layers and `source` (with_env > process > `.env`, first file wins, isolation keeps files, empty hides), the registry's sources (`Default`, `SliceDefault`, `Env`, `DotEnv`, `WithEnv`, `Code`, a set value equal to the default, a secret changed by code), lazy reads in the registry, a failed section listing every error once with no cascade, panicking report helpers, `env_names` / `unread_env_names` |
 | `sandwich/tests/dotenv.rs` | `.env` files (`dotenv` feature): quotes, escapes, comments, `export`, single-quoted `$`, `${VAR}` from earlier lines, BOM, first assignment wins, a bad line's error (file, line, variable, no value), a bad line after a multi-line secret that contains its text, a variable named only when certain, missing vs optional files, process over file and `with_env` over both, the source in the registry, `Jam::for_testing` reading `.env.testing` and never `.env` |
-| `sandwich/tests/testing.rs` | The harness (§4.5): lifecycle order around the body, shutdown after a body panic (inside the future, or while building it) with the panic kept, every load failure listed, a failed start shutting down, `start_fails`, `load_fails`, a fresh app per run |
+| `sandwich/tests/testing.rs` | The harness (§4.6): lifecycle order around the body, shutdown after a body panic (inside the future, or while building it) with the panic kept, every load failure listed, a failed start shutting down, `start_fails`, `load_fails`, a fresh app per run |
 | `sandwich-macros/tests/test_attr.rs` | `#[sandwich::test]` with a function or an expression jam, tokio arguments, `-> Result`, `#[should_panic]`; `#[slice(sections(..))]`; `#[derive(Section)]` with a prefix |
 | `sandwich-macros/tests/instances.rs` | Several instances of one slice type through marker types (§3.3): `get`, `get_named`, `Dep<T<M>>`, generic `depends(T<M>)` including a module path, start and reverse shutdown order, a missing instance failing only its dependents |
 | `sandwich-macros/tests/slice_macro.rs` | `#[slice]` (§3.4): both handler kinds, every parameter shape, every `depends` form, `allow` / `ignore`, several keys on one method, `#[register]`, generic slices, typed dependency failures, mixing with hand-written slices |
 | `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4, including the compiler's key/handler mismatch messages; bad `#[derive(Section)]` and `#[sandwich::test]` arguments, and a field type without `EnvValue` |
 | `sandwich/examples/settings.rs` | Its own tests (`cargo test --example settings`): the example's config through `#[sandwich::test]` |
 | `sandwich/tests/isolation.rs` | §9 isolation: two loafs of the same slice types started concurrently keep their own slice instances, contexts, sections, environment, events, runtime handlers, locks and shutdown; 8 stacks in parallel |
+| `sandwich/tests/shutdown.rs` | §4.3–4.4: `shutdown_with_timeout` in reverse order, a deadline aborting the running handler (its future dropped) and skipping the rest, failing and panicking handlers not stopping the others, `abort_shutdown` from another task and before a shutdown (cleared by the next start), `shutdown_until`, free-standing handler labels, a runtime without the time driver, `NoRuntime`, the `Phase` transitions |
 | `sandwich/tests/stability.rs` | Auto traits and `Send` futures, cancellation (dropped `execute` and `all` futures clean up), concurrent `push` / `lock` / `clear` / `execute` without deadlock, a 2,000-handler chain, nesting just under `MAX_DEPTH`, nested error attribution, early stop in `condition`, `emit_all` error order, panics in `LOAD` and in handlers, repeated lifecycles |
 | `slices/sw-notes/tests/notes.rs` | §11.3–11.4: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
 

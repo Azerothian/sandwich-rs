@@ -122,6 +122,12 @@ The `dotenv` feature adds `.env` files below the process environment, and
 `***`), and `loaf.config_errors()` lists every problem at once
 ([guide §9.5](docs/guide.md#95-env-files-renamed-variables-and-the-config-report)).
 
+For servers, `loaf.shutdown_with_timeout(Duration::from_secs(25))` stops
+slices in reverse dependency order within a grace period, aborts the one
+still running when it runs out, and reports which slices did not stop;
+`loaf.abort_shutdown()` (on a second signal) cuts it short at once
+([guide §6.1](docs/guide.md#61-stopping-a-server-deadlines-and-a-second-signal)).
+
 For tests, the `testing` feature builds a fresh app per test from your
 `fn configure() -> Jam` and always shuts it down, even when the test panics:
 
