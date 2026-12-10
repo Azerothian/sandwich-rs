@@ -401,6 +401,39 @@ installs a signal handler itself.
 `Stopping` or `Stopped`. A health endpoint can use it to fail liveness once
 the app is stopping.
 
+### 6.2 Health checks
+
+Each slice says what it needs to be ready, and one place asks them all.
+Declare checks in `register` (with `#[slice]`, from a `#[register]`
+method):
+
+```rust
+#[register]
+fn checks(self: &Arc<Self>, r: &mut Registrar<Self>) {
+    r.readiness("db", |me| async move {
+        me.pool.ping().await.map_err(|e| e.to_string())
+    });
+    r.readiness_sync("queue", |me| {
+        if me.polling.load(Ordering::SeqCst) { Ok(()) } else { Err("not polling".into()) }
+    });
+}
+```
+
+For something a handler creates, add the check then:
+`loaf.add_check(Probe::Readiness, "worker", move || ..)`.
+
+Your health endpoint (a slice of its own) runs them all at once:
+
+```rust
+let report = loaf.probe_within(Probe::Readiness, Duration::from_secs(2)).await;
+let status = if report.is_ok() && !report.checks.is_empty() { 200 } else { 503 };
+let body = report.to_string();   // "phase: running (ok)\ndb: ok\nqueue: not polling"
+```
+
+`is_ok()` also needs the app to be `Running` (readiness) or not stopping
+(liveness), so `/readyz` fails while starting and once shutdown begins. A
+check that panics or times out is a failed check, never a crash.
+
 ---
 
 ## 7. Dependencies and ordering

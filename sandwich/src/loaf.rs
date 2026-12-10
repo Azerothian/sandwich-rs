@@ -21,6 +21,7 @@ use crate::config::{
 use crate::deps::{check_normalised, normalise, sort_by_dependency_info, Dependency, Normalised};
 use crate::error::{Error, LoadError};
 use crate::event::{events, Event, Key, Signal};
+use crate::health::{check_fn, check_fn_sync, CheckEntry, CheckResult, HealthReport, Probe};
 use crate::lifecycle::{
     first, CutShort, Deadline, Either, Phase, ShutdownFailure, ShutdownReport, Trigger,
 };
@@ -340,6 +341,8 @@ struct Inner {
     phase: AtomicU8,
     /// Fired by `abort_shutdown`; reset by `initialize`.
     abort: Arc<Trigger>,
+    /// Readiness and liveness checks, in registration order.
+    checks: RwLock<Vec<CheckEntry>>,
 }
 
 /// The loaded engine. Cheap to clone (an `Arc` inside), `Send + Sync`.
@@ -393,6 +396,7 @@ impl Loaf {
                 state: RwLock::new(state),
                 phase: AtomicU8::new(Phase::Loaded.to_u8()),
                 abort: Arc::new(Trigger::default()),
+                checks: RwLock::new(Vec::new()),
             }),
             depth: 0,
         }
@@ -706,6 +710,149 @@ impl Loaf {
                 self.emit(events::UNCAUGHT_ERROR, e.clone()).await?;
                 Err(e)
             }
+        }
+    }
+
+    // ----- health checks -------------------------------------------------------
+
+    /// Add a readiness or liveness check at runtime, for something a
+    /// handler created (a connection, a worker). Slices usually declare
+    /// theirs in `register` ([`Registrar::readiness`](crate::Registrar::readiness)).
+    /// `name` labels it in reports.
+    ///
+    /// ```ignore
+    /// let probes = worker.probes();
+    /// loaf.add_check(Probe::Readiness, "engine-worker", move || {
+    ///     let ready = probes.ready();
+    ///     async move { ready }
+    /// });
+    /// ```
+    pub fn add_check<F, Fut>(&self, probe: Probe, name: impl Into<String>, f: F)
+    where
+        F: Fn() -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.push_check(probe, name.into(), check_fn(f));
+    }
+
+    /// [`Loaf::add_check`] for a check that doesn't need to wait.
+    pub fn add_check_sync<F>(&self, probe: Probe, name: impl Into<String>, f: F)
+    where
+        F: Fn() -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.push_check(probe, name.into(), check_fn_sync(f));
+    }
+
+    fn push_check(&self, probe: Probe, name: String, f: crate::health::CheckFn) {
+        self.inner
+            .checks
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(CheckEntry {
+                probe,
+                name,
+                slice: None,
+                f,
+            });
+    }
+
+    /// The names of the registered checks for `probe`, in order.
+    pub fn check_names(&self, probe: Probe) -> Vec<String> {
+        self.inner
+            .checks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|c| c.probe == probe)
+            .map(|c| c.name.clone())
+            .collect()
+    }
+
+    /// Run every readiness check, concurrently, and report each result with
+    /// the loaf's [`Phase`]. [`HealthReport::is_ok`] is the answer for a
+    /// `/readyz` endpoint. No check has a time limit here; see
+    /// [`Loaf::probe_within`].
+    pub async fn readiness(&self) -> HealthReport {
+        self.run_checks(Probe::Readiness, None).await
+    }
+
+    /// Run every liveness check. See [`Loaf::readiness`].
+    pub async fn liveness(&self) -> HealthReport {
+        self.run_checks(Probe::Liveness, None).await
+    }
+
+    /// Run `probe`'s checks, failing any that hasn't finished within
+    /// `limit` (its task is aborted). The timer doesn't need tokio's time
+    /// driver.
+    pub async fn probe_within(&self, probe: Probe, limit: Duration) -> HealthReport {
+        self.run_checks(probe, Some(limit)).await
+    }
+
+    async fn run_checks(&self, probe: Probe, limit: Option<Duration>) -> HealthReport {
+        let phase = self.phase();
+        let entries: Vec<CheckEntry> = self
+            .inner
+            .checks
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|c| c.probe == probe)
+            .cloned()
+            .collect();
+        let runtime = tokio::runtime::Handle::try_current();
+        let mut deadline = match (limit, &runtime) {
+            (Some(d), Ok(_)) => Deadline::after(d).ok(),
+            _ => None,
+        };
+        // start every check before waiting on any
+        let tasks: Vec<_> = entries
+            .iter()
+            .map(|c| {
+                let f = c.f.clone();
+                runtime
+                    .as_ref()
+                    .map(|rt| AbortOnDrop(rt.spawn(async move { f().await })))
+                    .map_err(|_| Error::NoRuntime.to_string())
+            })
+            .collect();
+        let mut checks = Vec::with_capacity(entries.len());
+        for (c, task) in entries.into_iter().zip(tasks) {
+            let result = match task {
+                Err(e) => Err(e),
+                Ok(task) => {
+                    let joined = match deadline.as_mut() {
+                        None => Some(task.await),
+                        // the check first: one that has finished passes
+                        // even if the deadline has passed since
+                        Some(d) => match first(task, std::pin::Pin::new(d)).await {
+                            Either::Left(r) => Some(r),
+                            Either::Right(()) => None,
+                        },
+                    };
+                    match joined {
+                        None => Err(format!(
+                            "timed out after {}",
+                            crate::config::format_duration(limit.unwrap_or_default())
+                        )),
+                        Some(Ok(r)) => r,
+                        Some(Err(j)) if j.is_panic() => Err(format!(
+                            "check panicked: {}",
+                            panic_message(j.into_panic().as_ref())
+                        )),
+                        Some(Err(_)) => Err("check was cancelled".to_string()),
+                    }
+                }
+            };
+            checks.push(CheckResult {
+                name: c.name,
+                slice: c.slice,
+                result,
+            });
+        }
+        HealthReport {
+            probe,
+            phase,
+            checks,
         }
     }
 
@@ -1119,6 +1266,7 @@ struct Toast {
     allow: Vec<&'static str>,
     ignore: Vec<&'static str>,
     sections: Vec<SectionDecl>,
+    checks: Vec<CheckEntry>,
 }
 
 impl Toast {
@@ -1198,6 +1346,7 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
             allow: registered.allow,
             ignore: registered.ignore,
             sections: registered.sections,
+            checks: registered.checks,
         });
     }
     loaf.write().types = types;
@@ -1309,6 +1458,16 @@ async fn load(jam: Jam) -> Result<(Loaf, LoadReport), LoadError> {
         chains.push((crumb, handlers));
     }
 
+    // declared checks first, then any a LOAD handler added
+    {
+        let mut checks: Vec<CheckEntry> = toasts
+            .iter_mut()
+            .flat_map(|t| std::mem::take(&mut t.checks))
+            .collect();
+        let mut held = loaf.inner.checks.write().unwrap_or_else(|e| e.into_inner());
+        checks.append(&mut held);
+        *held = checks;
+    }
     {
         let mut state = loaf.write();
         state.loaded.retain(|l| names.contains(&l.name));

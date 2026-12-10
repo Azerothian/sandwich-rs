@@ -128,6 +128,11 @@ still running when it runs out, and reports which slices did not stop;
 `loaf.abort_shutdown()` (on a second signal) cuts it short at once
 ([guide §6.1](docs/guide.md#61-stopping-a-server-deadlines-and-a-second-signal)).
 
+Slices declare named readiness and liveness checks
+(`r.readiness("db", |me| async move { .. })`), and a health endpoint asks
+them all with `loaf.readiness().await`, which also accounts for the
+lifecycle phase ([guide §6.2](docs/guide.md#62-health-checks)).
+
 For tests, the `testing` feature builds a fresh app per test from your
 `fn configure() -> Jam` and always shuts it down, even when the test panics:
 

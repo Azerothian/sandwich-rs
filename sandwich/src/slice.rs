@@ -10,6 +10,7 @@ use crate::config::{self, FromEnv, SectionDecl};
 use crate::deps::Dependency;
 use crate::error::{Error, LoadError};
 use crate::event::{Event, Key, Signal};
+use crate::health::{check_fn, check_fn_sync, CheckEntry, Probe};
 use crate::loaf::Loaf;
 
 /// A module: a name plus everything it declares in [`Slice::register`].
@@ -44,6 +45,7 @@ pub struct Registrar<S: Slice> {
     pub(crate) allow: Vec<&'static str>,
     pub(crate) ignore: Vec<&'static str>,
     pub(crate) sections: Vec<SectionDecl>,
+    pub(crate) checks: Vec<CheckEntry>,
     pub(crate) errors: Vec<LoadError>,
 }
 
@@ -188,6 +190,84 @@ impl<S: Slice> Registrar<S> {
         &mut self.sections[i]
     }
 
+    /// Add a readiness check named `name`: the app can take work only
+    /// while it passes. `f` gets this slice and returns `Err(reason)` when
+    /// not ready. Checks run when someone asks
+    /// ([`Loaf::readiness`](crate::Loaf::readiness)), each as its own task,
+    /// so a panic is a failed check. A slice that fails to load adds none.
+    ///
+    /// ```ignore
+    /// r.readiness("db", |me| async move {
+    ///     me.pool.ping().await.map_err(|e| e.to_string())
+    /// });
+    /// ```
+    pub fn readiness<F, Fut>(&mut self, name: impl Into<String>, f: F) -> &mut Self
+    where
+        F: Fn(Arc<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.check(Probe::Readiness, name, f)
+    }
+
+    /// [`Registrar::readiness`] for a check that doesn't need to wait.
+    ///
+    /// ```ignore
+    /// r.readiness_sync("queue", |me| if me.polling() { Ok(()) } else { Err("not polling".into()) });
+    /// ```
+    pub fn readiness_sync<F>(&mut self, name: impl Into<String>, f: F) -> &mut Self
+    where
+        F: Fn(&S) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.check_sync(Probe::Readiness, name, f)
+    }
+
+    /// Add a liveness check: failing it means the process should be
+    /// restarted. See [`Registrar::readiness`].
+    pub fn liveness<F, Fut>(&mut self, name: impl Into<String>, f: F) -> &mut Self
+    where
+        F: Fn(Arc<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        self.check(Probe::Liveness, name, f)
+    }
+
+    /// [`Registrar::liveness`] for a check that doesn't need to wait.
+    pub fn liveness_sync<F>(&mut self, name: impl Into<String>, f: F) -> &mut Self
+    where
+        F: Fn(&S) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.check_sync(Probe::Liveness, name, f)
+    }
+
+    fn check<F, Fut>(&mut self, probe: Probe, name: impl Into<String>, f: F) -> &mut Self
+    where
+        F: Fn(Arc<S>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let slice = self.slice.clone();
+        self.checks.push(CheckEntry {
+            probe,
+            name: name.into(),
+            slice: Some(self.name.to_string()),
+            f: check_fn(move || f(slice.clone())),
+        });
+        self
+    }
+
+    fn check_sync<F>(&mut self, probe: Probe, name: impl Into<String>, f: F) -> &mut Self
+    where
+        F: Fn(&S) -> Result<(), String> + Send + Sync + 'static,
+    {
+        let slice = self.slice.clone();
+        self.checks.push(CheckEntry {
+            probe,
+            name: name.into(),
+            slice: Some(self.name.to_string()),
+            f: check_fn_sync(move || f(&slice)),
+        });
+        self
+    }
+
     /// The slice being registered.
     pub fn slice(&self) -> &Arc<S> {
         &self.slice
@@ -208,6 +288,7 @@ pub(crate) struct Registered {
     pub allow: Vec<&'static str>,
     pub ignore: Vec<&'static str>,
     pub sections: Vec<SectionDecl>,
+    pub checks: Vec<CheckEntry>,
     pub errors: Vec<LoadError>,
 }
 
@@ -227,6 +308,7 @@ impl<S: Slice> DynSlice for S {
             allow: Vec::new(),
             ignore: Vec::new(),
             sections: Vec::new(),
+            checks: Vec::new(),
             errors: Vec::new(),
         };
         self.register(&mut r);
@@ -236,6 +318,7 @@ impl<S: Slice> DynSlice for S {
             allow: r.allow,
             ignore: r.ignore,
             sections: r.sections,
+            checks: r.checks,
             errors: r.errors,
         }
     }
