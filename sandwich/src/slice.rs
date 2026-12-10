@@ -46,6 +46,7 @@ pub struct Registrar<S: Slice> {
     pub(crate) ignore: Vec<&'static str>,
     pub(crate) sections: Vec<SectionDecl>,
     pub(crate) checks: Vec<CheckEntry>,
+    pub(crate) degradable: bool,
     pub(crate) errors: Vec<LoadError>,
 }
 
@@ -268,6 +269,17 @@ impl<S: Slice> Registrar<S> {
         self
     }
 
+    /// Let the app start without this slice: if its `INITIALIZE` or
+    /// `READY` handler fails (an error or a panic), `start()` records the
+    /// slice as degraded instead of failing, skips the slices that require
+    /// it, and carries on. See [`Loaf::degraded`](crate::Loaf::degraded).
+    /// Without this, a handler can still opt in for one failure by
+    /// returning [`Error::degraded`].
+    pub fn degradable(&mut self) -> &mut Self {
+        self.degradable = true;
+        self
+    }
+
     /// The slice being registered.
     pub fn slice(&self) -> &Arc<S> {
         &self.slice
@@ -289,6 +301,7 @@ pub(crate) struct Registered {
     pub ignore: Vec<&'static str>,
     pub sections: Vec<SectionDecl>,
     pub checks: Vec<CheckEntry>,
+    pub degradable: bool,
     pub errors: Vec<LoadError>,
 }
 
@@ -309,6 +322,7 @@ impl<S: Slice> DynSlice for S {
             ignore: Vec::new(),
             sections: Vec::new(),
             checks: Vec::new(),
+            degradable: false,
             errors: Vec::new(),
         };
         self.register(&mut r);
@@ -319,6 +333,7 @@ impl<S: Slice> DynSlice for S {
             ignore: r.ignore,
             sections: r.sections,
             checks: r.checks,
+            degradable: r.degradable,
             errors: r.errors,
         }
     }

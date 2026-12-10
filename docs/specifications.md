@@ -146,6 +146,7 @@ impl<S: Slice> Registrar<S> {
     pub fn readiness(&mut self, name, f: impl Fn(Arc<S>) -> impl Future<Output = Result<(), String>>) -> &mut Self;  // §3.7
     pub fn readiness_sync(&mut self, name, f: impl Fn(&S) -> Result<(), String>) -> &mut Self;
     pub fn liveness(&mut self, name, f) -> &mut Self;        pub fn liveness_sync(&mut self, name, f) -> &mut Self;
+    pub fn degradable(&mut self) -> &mut Self;               // §4.2
     pub fn slice(&self) -> &Arc<S>;
 }
 pub struct Ctx<A = ()> { pub loaf: Loaf, pub args: Arc<A> }
@@ -256,6 +257,7 @@ exactly the hand-written form, so the macro adds no runtime behaviour.
 | `allow(KEY, ..)` | Repeatable. `Registrar::allow` (§6). |
 | `ignore(KEY, ..)` | Repeatable. `Registrar::ignore` (§6). |
 | `sections(TYPE, ..)` | Repeatable. `Registrar::section::<TYPE>()` (§3.6). |
+| `degradable` | `Registrar::degradable()` (§4.2). |
 
 **Methods**
 
@@ -601,6 +603,10 @@ impl HealthReport {
 - `Display` prints `phase: <phase> (ok|not ok)`, then `name: ok` or
   `name: <reason>` per check, one per line, for a probe's response body.
 - `loaf.check_names(probe)` lists the registered names.
+- Readiness reports start with one failed entry per slice that failed to
+  load (`did not load: <error>`) and per degraded slice (`degraded:
+  <reason>`, §4.2), named after the slice, before the registered checks.
+  Liveness reports don't include them.
 
 A health endpoint is an ordinary slice (or `main`) that calls these. The
 engine serves nothing itself.
@@ -677,6 +683,43 @@ not shut down automatically. The caller still holds the `Loaf`, so it can call
 
 `start()` is `initialize()` followed by `ready()`.
 
+**Degraded start (opt-in).** A server should keep serving its health
+endpoint when one part can't start (settings missing, a service down), and
+report why instead of exiting. Two ways to opt in:
+
+- A slice calls `r.degradable()` in `register` (`#[slice(degradable)]`):
+  any error or panic from its `INITIALIZE` or `READY` handler degrades it.
+- Any `INITIALIZE` / `READY` handler returns `Err(Error::degraded(reason))`.
+  (Anywhere else, `Error::Degraded` is an ordinary error.)
+
+When a slice is degraded, `initialize()` / `ready()` record a `Degraded {
+slice, event, reason }` and carry on with the next handler. Then:
+
+- A slice that **requires** a degraded slice (a required name, a typed
+  dependency, or a `oneOf` group with no member up) is degraded too, with
+  `DegradedReason::Dependency(name)`, and its handler is **skipped**. This
+  applies transitively, and to slices with no handler for the event.
+  Optional dependencies don't count.
+- A degraded slice gets no further start handlers (no `READY` after a
+  degraded `INITIALIZE`).
+- `SHUTDOWN` (every shutdown method) skips the slices whose `INITIALIZE`
+  handler was skipped: they never started. A slice whose own handler
+  failed still gets `SHUTDOWN`, since it may have started something.
+- `UNCAUGHT_ERROR` is not emitted for a degraded slice, and `start()`
+  returns `Ok`. The loaf reaches `Phase::Running`.
+- `loaf.degraded()` lists them in order, `loaf.is_degraded(name)` checks
+  one, and `loaf.readiness()` reports each as a failed check named after the
+  slice (`degraded: <reason>`), so `/readyz` answers 503 with the reason.
+  The next `initialize()` clears the list.
+
+`DegradedReason` is `Failed(Error)` (the handler's error, `Error::Degraded`
+or `Error::HandlerPanicked`) or `Dependency(String)`. Without either opt-in,
+nothing changes: the first error stops the chain as before.
+
+`loaf.load_failures()` keeps the `LoadReport`'s failures (a slice whose
+config section couldn't be read, say), and `loaf.readiness()` reports each
+as a failed check too (`did not load: <error>`).
+
 ### 4.3 `shutdown()`
 
 `shutdown()` emits `SHUTDOWN` in **reverse dependency order**: a slice shuts
@@ -744,6 +787,7 @@ before `load()` and calls these from it.
 | `LOAD` handler fails or panics | That slice goes into `failures` (`LoadError::LoadHandler`), with a cascade. |
 | A declared config section can't be read | Each slice that declared it goes into `failures` (`LoadError::Section`), with a cascade. |
 | Dependency cycle | `load()` returns `Err(LoadError::Cycle)`. |
+| `initialize` or `ready` handler returns `Error::degraded(..)`, or fails in a `degradable` slice | Recorded in `loaf.degraded()`; slices that require it are skipped and recorded; `start()` goes on. |
 | `initialize` or `ready` handler fails | `UNCAUGHT_ERROR` runs, then `Err` is returned. |
 | Error from a handler in a user `execute` or `emit` | `Err(Error::Handler { event, slice, source })`. It is not routed anywhere. |
 | A `SHUTDOWN` handler fails or panics under `shutdown_with_timeout` / `shutdown_until` | Recorded in `ShutdownReport::failed`; the next handler runs. |
@@ -1079,6 +1123,7 @@ slices; `Error` covers everything at runtime. Both are `Clone`, `Send`,
 | `ContextMissing(type_name)` | `Loaf::try_context::<T>()` found no `T` on the `Jam` (§3.3) |
 | `Load(Arc<LoadError>)` | A `LoadError` converted with `?` (`From<LoadError> for Error`) |
 | `Section(SectionError)` | `Loaf::section::<T>()` or a `Section<T>` parameter couldn't read a section nobody declared (§3.6) |
+| `Degraded(reason)` | Returned by `Error::degraded`: from a start handler, degrades the slice instead of failing `start()` (§4.2). Display: the reason. |
 | `Custom(source)` | An error from slice code that is not yet attributed |
 
 The `Display` strings for the missing-dependency and cycle errors match
@@ -1092,6 +1137,7 @@ sandwich exactly.
   `db.insert(..).await.handler_err()?`.
 - `Error::msg("…")` creates a `Custom` error from a message.
 - `Error::missing(name)` creates a `SliceNotFound` error.
+- `Error::degraded(reason)` creates a `Degraded` error (§4.2).
 - When a `Custom` error leaves a handler, the engine turns it into
   `Handler { event, slice, source }`. Every other variant passes through
   unchanged. A `?` on a nested `cx.loaf.execute(..)` therefore keeps the
@@ -1216,6 +1262,10 @@ impl Loaf {
     async fn readiness(&self) -> HealthReport;
     async fn liveness(&self) -> HealthReport;
     async fn probe_within(&self, Probe, Duration) -> HealthReport;
+    // degraded start (§4.2)
+    fn degraded(&self) -> Vec<Degraded>;
+    fn is_degraded(&self, name: &str) -> bool;
+    fn load_failures(&self) -> Vec<SliceFailure>;
     // events (waterfall)
     async fn execute<T, A>(&self, Event<T, A>, T, A) -> Result<T, Error>;
     async fn condition<T, A, P>(&self, Event<T, A>, P, T, A) -> Result<T, Error>;
@@ -1421,6 +1471,7 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich/examples/settings.rs` | Its own tests (`cargo test --example settings`): the example's config through `#[sandwich::test]` |
 | `sandwich/tests/isolation.rs` | §9 isolation: two loafs of the same slice types started concurrently keep their own slice instances, contexts, sections, environment, events, runtime handlers, locks and shutdown; 8 stacks in parallel |
 | `sandwich/tests/health.rs` | §3.7: declared async and sync checks reading slice state, the phase in `is_ok`, the `Display` body, runtime checks after declared ones, checks added in `LOAD` kept, none from a failed slice, panics and timeouts as failures, concurrent checks, no runtime |
+| `sandwich/tests/degraded.rs` | §4.2 degraded start: a degradable slice failing at `INITIALIZE` (core's worker shape), its dependents skipped, no `READY` for degraded slices, readiness reasons, liveness unaffected, shutdown skipping never-started slices (both shutdown methods), `Error::degraded` from any handler, no opt-in still failing with `UNCAUGHT_ERROR`, a panic, transitive and handler-less dependents, `oneOf`, degraded at `READY`, a new start clearing the list, load failures in readiness, `Error::Degraded` outside a start, a hand-written degradable slice |
 | `sandwich/tests/shutdown.rs` | §4.3–4.4: `shutdown_with_timeout` in reverse order, a deadline aborting the running handler (its future dropped) and skipping the rest, failing and panicking handlers not stopping the others, `abort_shutdown` from another task and before a shutdown (cleared by the next start), `shutdown_until`, free-standing handler labels, a runtime without the time driver, `NoRuntime`, the `Phase` transitions |
 | `sandwich/tests/stability.rs` | Auto traits and `Send` futures, cancellation (dropped `execute` and `all` futures clean up), concurrent `push` / `lock` / `clear` / `execute` without deadlock, a 2,000-handler chain, nesting just under `MAX_DEPTH`, nested error attribution, early stop in `condition`, `emit_all` error order, panics in `LOAD` and in handlers, repeated lifecycles |
 | `slices/sw-notes/tests/notes.rs` | §11.3–11.4: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |

@@ -406,3 +406,29 @@ fn compile_errors_are_clear() {
     let t = trybuild::TestCases::new();
     t.compile_fail("tests/ui/*.rs");
 }
+
+// ----- degradable --------------------------------------------------------------
+
+/// `#[slice(degradable)]`: a failing start handler degrades the slice.
+struct NeedsSettings;
+
+#[slice(name = "needs-settings", degradable)]
+impl NeedsSettings {
+    #[on(events::INITIALIZE)]
+    async fn init(self: Arc<Self>) -> Result<(), Error> {
+        Err(Error::msg("SETTING is not set"))
+    }
+}
+
+#[tokio::test]
+async fn degradable_slices_let_start_succeed() {
+    let (loaf, _) = Jam::new("t").slice(NeedsSettings).load().await.unwrap();
+    loaf.start().await.unwrap();
+    assert!(loaf.is_degraded("needs-settings"));
+    let report = loaf.readiness().await;
+    assert!(!report.is_ok());
+    assert!(
+        report.to_string().contains("SETTING is not set"),
+        "{report}"
+    );
+}

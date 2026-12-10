@@ -128,10 +128,14 @@ still running when it runs out, and reports which slices did not stop;
 `loaf.abort_shutdown()` (on a second signal) cuts it short at once
 ([guide §6.1](docs/guide.md#61-stopping-a-server-deadlines-and-a-second-signal)).
 
+A slice marked `#[slice(degradable)]` (or a handler returning
+`Error::degraded(reason)`) doesn't stop `start()`: it is recorded in
+`loaf.degraded()`, the slices that require it are skipped, and readiness
+reports why ([guide §6.2](docs/guide.md#62-starting-without-a-part-degraded-slices)).
 Slices declare named readiness and liveness checks
 (`r.readiness("db", |me| async move { .. })`), and a health endpoint asks
 them all with `loaf.readiness().await`, which also accounts for the
-lifecycle phase ([guide §6.2](docs/guide.md#62-health-checks)).
+lifecycle phase ([guide §6.3](docs/guide.md#63-health-checks)).
 
 For tests, the `testing` feature builds a fresh app per test from your
 `fn configure() -> Jam` and always shuts it down, even when the test panics:

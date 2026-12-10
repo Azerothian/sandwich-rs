@@ -115,6 +115,40 @@ impl ShutdownReport {
     }
 }
 
+// ----- degraded slices ----------------------------------------------------------
+
+/// A slice that `start()` let go on without (see
+/// [`Loaf::degraded`](crate::Loaf::degraded)).
+#[derive(Debug, Clone)]
+pub struct Degraded {
+    /// The slice (or the label of a free-standing handler).
+    pub slice: String,
+    /// The event during which it was degraded (`INITIALIZE` or `READY`).
+    pub event: &'static str,
+    pub reason: DegradedReason,
+}
+
+/// Why a slice is degraded.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum DegradedReason {
+    /// Its handler returned [`Error::Degraded`], or the slice is
+    /// [degradable](crate::Registrar::degradable) and its handler failed
+    /// or panicked.
+    Failed(Error),
+    /// It requires this slice, which is degraded. Its handler was not run.
+    Dependency(String),
+}
+
+impl std::fmt::Display for DegradedReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DegradedReason::Failed(e) => write!(f, "{e}"),
+            DegradedReason::Dependency(d) => write!(f, "requires `{d}`, which is degraded"),
+        }
+    }
+}
+
 // ----- trigger ----------------------------------------------------------------
 
 /// A one-way flag a future can wait on. Firing wakes every waiter; once
