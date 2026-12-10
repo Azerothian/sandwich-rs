@@ -181,6 +181,17 @@ name. The caller then uses `S`'s own methods. The calling crate must depend on
 `S`'s crate. Declare `Dependency::slice::<S>()` too, so `S` initialises first
 and shuts down last.
 
+**Several instances of one slice.** Make each instance its own type with a
+marker type parameter, `Listener<I: Instance>` loaded as `Listener<Health>`
+and `Listener<Service>`, where the marker supplies the name (and, if needed,
+the instance's own event keys) through associated consts. Each instance then
+has its own `TypeId`, so `get::<Listener<Health>>()`, `Dep<Listener<Health>>`,
+`Dependency::slice::<Listener<Health>>()` and `#[slice(depends(Listener<Health>))]`
+all pick that instance, and the dependency sort orders and shuts down each
+one separately. Two instances of the *same* type (told apart only by name)
+also load, but `get`, `Dep` and typed dependencies see only the first one
+loaded; reach the others with `get_named::<S>(name)` and name dependencies.
+
 **Other slices, through keys.** A slice owns a key (a `const` in its crate)
 and emits or executes it. Any slice that knows the key can handle it, and the
 owner never needs to know who listens.
@@ -238,7 +249,7 @@ exactly the hand-written form, so the macro adds no runtime behaviour.
 | Argument | Meaning |
 | --- | --- |
 | `name = EXPR` | Required. Any `&str` expression, for example a `const`. |
-| `depends(ITEM, ..)` | Repeatable. A string literal is `Dependency::name`; a path is a slice type, `Dependency::slice::<T>()`; a call chain starting with `on(..)`, `on_name(..)`, `rules()`, `one_of(..)`, `name(..)` or `slice::<T>()` is that `Dependency` builder; anything else must convert `Into<Dependency>`. |
+| `depends(ITEM, ..)` | Repeatable. A string literal is `Dependency::name`; a type path, generic or not (`Users`, `AxumSlice<Health>`, `a::B<C>`), is a slice type, `Dependency::slice::<T>()`; a call chain starting with `on(..)`, `on_name(..)`, `rules()`, `one_of(..)`, `name(..)` or `slice::<T>()` is that `Dependency` builder; anything else must convert `Into<Dependency>`. |
 | `allow(KEY, ..)` | Repeatable. `Registrar::allow` (§6). |
 | `ignore(KEY, ..)` | Repeatable. `Registrar::ignore` (§6). |
 | `sections(TYPE, ..)` | Repeatable. `Registrar::section::<TYPE>()` (§3.6). |

@@ -28,7 +28,8 @@
 //! - `name = EXPR` (required): the slice name, any `&str` expression.
 //! - `depends(..)` (repeatable): each item becomes a `Dependency`.
 //!   - a string literal, `"x"`, is a dependency by name;
-//!   - a path, `Users`, is a typed dependency, `Dependency::slice::<Users>()`;
+//!   - a type, `Users` or `AxumSlice<Health>`, is a typed dependency,
+//!     `Dependency::slice::<Users>()`;
 //!   - a call starting with `on(..)`, `on_name(..)`, `rules()`, `one_of(..)`,
 //!     `name(..)` or `slice::<T>()` is a `Dependency` builder;
 //!   - anything else must convert into a `Dependency`.
@@ -173,7 +174,7 @@ pub fn slice(args: TokenStream, input: TokenStream) -> TokenStream {
 #[derive(Default, Clone)]
 struct Args {
     name: Option<Expr>,
-    depends: Vec<Expr>,
+    depends: Vec<DepArg>,
     allow: Vec<Expr>,
     ignore: Vec<Expr>,
     sections: Vec<Type>,
@@ -196,7 +197,7 @@ fn parse_args(tokens: TokenStream2) -> syn::Result<Args> {
             }
             args.name = Some(meta.value()?.parse()?);
         } else if meta.path.is_ident("depends") {
-            args.depends.extend(list(&meta)?);
+            args.depends.extend(dep_list(&meta)?);
         } else if meta.path.is_ident("allow") {
             args.allow.extend(list(&meta)?);
         } else if meta.path.is_ident("ignore") {
@@ -216,6 +217,49 @@ fn parse_args(tokens: TokenStream2) -> syn::Result<Args> {
     });
     parser.parse2(tokens)?;
     Ok(args)
+}
+
+/// One `depends(..)` item: a slice type (`Users`, `AxumSlice<Health>`,
+/// `a::B<C>`) or any other expression.
+#[derive(Clone)]
+enum DepArg {
+    Type(syn::TypePath),
+    Expr(Expr),
+}
+
+/// Parse `depends(..)`. A generic type like `AxumSlice<Health>` is not an
+/// expression (`<` would be a comparison), so each item is tried as a
+/// type first: a plain path, with or without `<..>` arguments, followed by
+/// `,` or the end. Anything else (`"name"`, `on(X).required(..)`,
+/// `slice::<T>()`) is parsed as an expression.
+fn dep_list(meta: &ParseNestedMeta) -> syn::Result<Vec<DepArg>> {
+    use syn::parse::discouraged::Speculative;
+    let content;
+    syn::parenthesized!(content in meta.input);
+    let mut out = Vec::new();
+    while !content.is_empty() {
+        let fork = content.fork();
+        let as_type = fork.parse::<syn::TypePath>().ok().filter(|t| {
+            t.qself.is_none()
+                && t.path
+                    .segments
+                    .iter()
+                    .all(|s| !matches!(s.arguments, syn::PathArguments::Parenthesized(_)))
+                && (fork.is_empty() || fork.peek(Token![,]))
+        });
+        match as_type {
+            Some(t) => {
+                content.advance_to(&fork);
+                out.push(DepArg::Type(t));
+            }
+            None => out.push(DepArg::Expr(content.parse()?)),
+        }
+        if content.is_empty() {
+            break;
+        }
+        content.parse::<Token![,]>()?;
+    }
+    Ok(out)
 }
 
 const BUILDERS: [&str; 6] = ["on", "on_name", "rules", "one_of", "name", "slice"];
@@ -244,7 +288,14 @@ fn qualify(e: Expr) -> Expr {
     }
 }
 
-fn dependency(e: Expr) -> TokenStream2 {
+fn dependency(arg: DepArg) -> TokenStream2 {
+    let e = match arg {
+        DepArg::Type(t) => {
+            let span = t.span();
+            return quote_spanned!(span=> ::sandwich::Dependency::slice::<#t>());
+        }
+        DepArg::Expr(e) => e,
+    };
     let span = e.span();
     match e {
         Expr::Lit(lit) if matches!(lit.lit, syn::Lit::Str(_)) => {
