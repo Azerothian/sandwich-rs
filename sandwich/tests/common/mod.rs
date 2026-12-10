@@ -46,6 +46,11 @@ impl TestSlice {
         self
     }
 
+    /// Any other declaration, replayed inside `register`.
+    pub fn with_reg(self, f: impl Fn(&mut Registrar<TestSlice>) + Send + Sync + 'static) -> Self {
+        self.reg(f)
+    }
+
     pub fn dep(self, d: impl Into<Dependency>) -> Self {
         let d = d.into();
         self.reg(move |r| {

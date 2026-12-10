@@ -143,6 +143,9 @@ impl<S: Slice> Registrar<S> {
     pub fn ignore(&mut self, key: impl Key) -> &mut Self;                // §6, this slice only
     pub fn section<T: FromEnv>(&mut self) -> &mut Self;                  // §3.6
     pub fn section_defaults<T: FromEnv>(&mut self, f: impl Fn(&mut T)) -> &mut Self;  // §3.6
+    pub fn readiness(&mut self, name, f: impl Fn(Arc<S>) -> impl Future<Output = Result<(), String>>) -> &mut Self;  // §3.7
+    pub fn readiness_sync(&mut self, name, f: impl Fn(&S) -> Result<(), String>) -> &mut Self;
+    pub fn liveness(&mut self, name, f) -> &mut Self;        pub fn liveness_sync(&mut self, name, f) -> &mut Self;
     pub fn slice(&self) -> &Arc<S>;
 }
 pub struct Ctx<A = ()> { pub loaf: Loaf, pub args: Arc<A> }
@@ -556,6 +559,51 @@ included. `config::ConfigErrors(&errors)` displays them as
 secret.
 
 ---
+
+### 3.7 Health checks
+
+Slices declare named **readiness** checks (can the app take work now?) and
+**liveness** checks (should the process be restarted?) in `register`:
+
+```rust
+r.readiness("db", |me| async move { me.pool.ping().await.map_err(|e| e.to_string()) });
+r.readiness_sync("queue", |me| if me.polling() { Ok(()) } else { Err("not polling".into()) });
+r.liveness_sync("loop", |me| me.heartbeat_fresh());
+```
+
+A check returns `Err(reason)` when it fails. Something created at runtime
+adds its check with `loaf.add_check(Probe::Readiness, name, || async { .. })`
+or `add_check_sync`; those come after the declared ones. A slice that fails
+to load adds no checks; checks added by a `LOAD` handler are kept.
+
+`loaf.readiness()` / `loaf.liveness()` run every check of that probe
+**concurrently**, each as its own tokio task, and return a `HealthReport`:
+
+```rust
+pub enum Probe { Readiness, Liveness }
+pub struct HealthReport { pub probe: Probe, pub phase: Phase, pub checks: Vec<CheckResult> }
+pub struct CheckResult { pub name: String, pub slice: Option<String>, pub result: Result<(), String> }
+impl HealthReport {
+    pub fn is_ok(&self) -> bool;                       // see below
+    pub fn failures(&self) -> impl Iterator<Item = &CheckResult>;
+}
+```
+
+- `is_ok()` for readiness: the loaf is `Phase::Running` (§4.4) and every
+  check passed. For liveness: the loaf is not stopping and every check
+  passed. No checks at all is not a failure; a caller that wants "no check
+  is not ready" adds `&& !report.checks.is_empty()`.
+- A check that panics fails with `check panicked: <message>`. Outside a
+  runtime every check fails with the `NoRuntime` message. Nothing panics.
+- `loaf.probe_within(probe, limit)` fails any check not finished within
+  `limit` (`timed out after <limit>`) and aborts it. The timer doesn't use
+  tokio's time driver.
+- `Display` prints `phase: <phase> (ok|not ok)`, then `name: ok` or
+  `name: <reason>` per check, one per line, for a probe's response body.
+- `loaf.check_names(probe)` lists the registered names.
+
+A health endpoint is an ordinary slice (or `main`) that calls these. The
+engine serves nothing itself.
 
 ## 4. Lifecycle
 
@@ -1161,6 +1209,13 @@ impl Loaf {
     async fn shutdown_until(&self, impl Future<Output = ()> + Send) -> Result<ShutdownReport, Error>;
     fn abort_shutdown(&self);
     fn phase(&self) -> Phase;                                                         // §4.4
+    // health checks (§3.7)
+    fn add_check(&self, Probe, name, f: impl Fn() -> impl Future<Output = Result<(), String>>);
+    fn add_check_sync(&self, Probe, name, f: impl Fn() -> Result<(), String>);
+    fn check_names(&self, Probe) -> Vec<String>;
+    async fn readiness(&self) -> HealthReport;
+    async fn liveness(&self) -> HealthReport;
+    async fn probe_within(&self, Probe, Duration) -> HealthReport;
     // events (waterfall)
     async fn execute<T, A>(&self, Event<T, A>, T, A) -> Result<T, Error>;
     async fn condition<T, A, P>(&self, Event<T, A>, P, T, A) -> Result<T, Error>;
@@ -1365,6 +1420,7 @@ ported file lists, at its top, the jest cases it skips or adapts and why.
 | `sandwich-macros/tests/ui/*.rs` | trybuild: the exact compile errors for each misuse listed in §3.4, including the compiler's key/handler mismatch messages; bad `#[derive(Section)]` and `#[sandwich::test]` arguments, and a field type without `EnvValue` |
 | `sandwich/examples/settings.rs` | Its own tests (`cargo test --example settings`): the example's config through `#[sandwich::test]` |
 | `sandwich/tests/isolation.rs` | §9 isolation: two loafs of the same slice types started concurrently keep their own slice instances, contexts, sections, environment, events, runtime handlers, locks and shutdown; 8 stacks in parallel |
+| `sandwich/tests/health.rs` | §3.7: declared async and sync checks reading slice state, the phase in `is_ok`, the `Display` body, runtime checks after declared ones, checks added in `LOAD` kept, none from a failed slice, panics and timeouts as failures, concurrent checks, no runtime |
 | `sandwich/tests/shutdown.rs` | §4.3–4.4: `shutdown_with_timeout` in reverse order, a deadline aborting the running handler (its future dropped) and skipping the rest, failing and panicking handlers not stopping the others, `abort_shutdown` from another task and before a shutdown (cleared by the next start), `shutdown_until`, free-standing handler labels, a runtime without the time driver, `NoRuntime`, the `Phase` transitions |
 | `sandwich/tests/stability.rs` | Auto traits and `Send` futures, cancellation (dropped `execute` and `all` futures clean up), concurrent `push` / `lock` / `clear` / `execute` without deadlock, a 2,000-handler chain, nesting just under `MAX_DEPTH`, nested error attribution, early stop in `condition`, `emit_all` error order, panics in `LOAD` and in handlers, repeated lifecycles |
 | `slices/sw-notes/tests/notes.rs` | §11.3–11.4: the schema waterfall, contribution order and foreign keys, a missing typed dependency, shutdown, a dependent using the database during shutdown, connection failure, the pooling assumption |
