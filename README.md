@@ -103,7 +103,10 @@ atomics. To reach another slice, take a `Dep<OtherSlice>` parameter (or call
 `.context(AppConfig { .. })` and take a `Context<AppConfig>` parameter. The
 `app` example shows both, and the [guide](docs/guide.md) covers every
 parameter type. Wrap foreign errors with `.handler_err()?`
-(`sandwich::ResultExt`).
+(`sandwich::ResultExt`). To run several instances of one slice (two HTTP
+listeners), give it a marker type parameter so each instance is its own
+type: `Dep<Listener<Health>>`, `depends(Listener<Health>)`
+([guide §9.2](docs/guide.md#92-calling-another-slice-directly)).
 
 Settings from environment variables go in a **config section**, a
 `#[derive(Section)]` struct with `#[env("NAME", default = ..)]` fields. A slice

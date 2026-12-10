@@ -498,8 +498,47 @@ slice as an `Option<Arc<Inventory>>`.
 
 Declare the dependency too (`depends(Inventory)`), so `Inventory` is
 initialised first and shut down last. `main` can use `loaf.get::<T>()` the
-same way. `get_named::<T>("name")` picks one instance when there are several
-of the same type.
+same way.
+
+**Several instances of one slice** (two HTTP listeners, two database
+pools): give the slice a marker type parameter, so each instance is its own
+type. The marker carries what differs, such as the name:
+
+```rust
+pub trait Instance: Send + Sync + 'static {
+    const NAME: &'static str;
+}
+pub struct Health;
+impl Instance for Health { const NAME: &'static str = "listener-health"; }
+pub struct Service;
+impl Instance for Service { const NAME: &'static str = "listener-service"; }
+
+pub struct Listener<I: Instance> { port: u16, _i: PhantomData<I> }
+
+#[slice(name = I::NAME)]
+impl<I: Instance> Listener<I> { /* handlers */ }
+
+#[slice(name = "api", depends(Listener<Service>))]
+impl Api {
+    #[on(events::INITIALIZE)]
+    async fn init(self: Arc<Self>, service: Dep<Listener<Service>>) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
+let jam = Jam::new("app")
+    .slice(Listener::<Health> { port: 9000, _i: PhantomData })
+    .slice(Listener::<Service> { port: 8080, _i: PhantomData })
+    .slice(Api);
+```
+
+`get::<Listener<Health>>()`, `Dep<Listener<Health>>` and
+`depends(Listener<Health>)` each pick that instance, and each instance is
+started and shut down in its own place in the dependency order.
+`parton-axum`'s `AxumSlice<I>` works this way. Two instances of the *same*
+type also load (with different names), but `get`, `Dep` and typed
+dependencies only see the first; reach the others with
+`get_named::<T>("name")` and `depends("name")`.
 
 ### 9.3 Talking through events
 
