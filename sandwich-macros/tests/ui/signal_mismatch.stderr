@@ -22,9 +22,8 @@ help: the trait `Handles<S, H, M>` is conditionally implemented for `Signal<A>`
 note: required by a bound in `Registrar::<S>::handle`
   --> $WORKSPACE/sandwich/src/slice.rs
    |
-   | impl<S: Slice> Registrar<S> {
-...
    |     pub fn handle<K, H, M>(&mut self, key: K, handler: H) -> &mut Self
+   |            ------ required by a bound in this associated function
    |     where
    |         K: crate::handler::Handles<S, H, M>,
    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Registrar::<S>::handle`

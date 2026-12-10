@@ -74,8 +74,6 @@ help: the trait `EnvValue` is not implemented for `Level`
 note: required by a bound in `FieldValue::of`
  --> $WORKSPACE/sandwich/src/config.rs
   |
-  | impl FieldValue {
-...
   |     pub fn of<T: EnvValue>(text: Option<String>) -> Self {
   |                  ^^^^^^^^ required by this bound in `FieldValue::of`
 
